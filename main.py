@@ -7642,6 +7642,375 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "        response[\"coverage\"][\"truncated\"][\"active_pinned_other_calendars\"] = len(pinned) > 80\n"
         "    return response\n"
     ),
+    'mse_gate': (
+        "\"\"\"MSE entry gate: explicit readiness and existing FDD matrix, never a risk override.\n"
+        "\n"
+        "The caller supplies an authenticated request, transaction and dictionary cursor.\n"
+        "Only decision evidence is written. Configuration, ownership and SL/CAC state are\n"
+        "read-only. Missing evidence in ENFORCE is a denial, including an unresolved bot\n"
+        "family. The bot/symbol contract deliberately does not infer direction or strategy.\n"
+        "\"\"\"\n"
+        "from __future__ import annotations\n"
+        "\n"
+        "from _opt_bot_api_embedded.mse_runtime_contract import (\n"
+        "    CORE_CONFIG_ID, CORE_PARAMETERS, MSEError, MSEDenied, MSEUnavailable,\n"
+        "    canonical_json, digest, integer, text,\n"
+        ")\n"
+        "\n"
+        "GATE_CONTRACT = \"mse_gate_v1\"\n"
+        "MIGRATION_VERSION = \"005_mse_enforce\"\n"
+        "MIGRATION_CONTRACT = \"mse_enforce_v1_20261209\"\n"
+        "POLICY_VERSION = \"mse_intraday_strict_v1_20261209\"\n"
+        "TARGET = (\"prod\", 13008411, \"ICMarketsEU-MT5-5\")\n"
+        "HEARTBEAT_TTL = 120\n"
+        "GRANT_TTL = 30\n"
+        "IDENTITY = (\"env\", \"account_login\", \"broker_server\", \"bot_kind\", \"bot_id\", \"source_id\", \"instance_id\", \"run_id\")\n"
+        "BOT_SOURCES = {\"n4\": {\"m50\", \"nm50\"}, \"n5\": {\"s2\"}, \"n6\": {\"m10\"}, \"n7\": {\"dj\"}, \"n8\": {\"inbr\"},\n"
+        "               \"n9\": {\"smbrk\"}, \"n10\": {\"pivot\"}, \"n11\": {\"kcbb\"}, \"n12\": {\"fib\"}, \"n13\": {\"gap\"}, \"bot123\": {\"bot123\"}}\n"
+        "SESSION_EQUAL = (\"symbol\", \"leg_id\", \"start_utc\", \"end_utc\", \"prior_utc\", \"market_status\",\n"
+        "                 \"thin\", \"bank_holiday\", \"lead_market_holiday\", \"baseline_eligible\")\n"
+        "\n"
+        "\n"
+        "def validate_gate_request(payload):\n"
+        "    if not isinstance(payload, dict) or set(payload) != {\"schema_version\", \"symbols\", *IDENTITY}:\n"
+        "        raise MSEError(\"MSE gate requires exact identity and symbols\")\n"
+        "    if type(payload[\"schema_version\"]) is not int or payload[\"schema_version\"] != 1:\n"
+        "        raise MSEError(\"unsupported MSE gate schema_version\")\n"
+        "    integer(payload[\"account_login\"], \"account_login\", 1)\n"
+        "    for key in IDENTITY:\n"
+        "        if key != \"account_login\":\n"
+        "            text(payload[key], key)\n"
+        "    if tuple(payload[k] for k in (\"env\", \"account_login\", \"broker_server\")) != TARGET:\n"
+        "        raise MSEDenied(\"MSE gate is scoped to prod 13008411 / ICMarketsEU-MT5-5\")\n"
+        "    if payload[\"bot_kind\"] not in BOT_SOURCES or payload[\"source_id\"] not in BOT_SOURCES[payload[\"bot_kind\"]]:\n"
+        "        raise MSEDenied(\"MSE gate bot/source identity is not registered\")\n"
+        "    symbols = payload[\"symbols\"]\n"
+        "    if not isinstance(symbols, list) or not 1 <= len(symbols) <= 256:\n"
+        "        raise MSEError(\"MSE gate requires 1..256 symbols\")\n"
+        "    for symbol in symbols:\n"
+        "        text(symbol, \"symbol\", 64)\n"
+        "    if len(set(symbols)) != len(symbols):\n"
+        "        raise MSEError(\"MSE gate symbols must be unique\")\n"
+        "    return payload\n"
+        "\n"
+        "\n"
+        "def _one(cursor):\n"
+        "    row = cursor.fetchone()\n"
+        "    return dict(row) if row is not None else None\n"
+        "\n"
+        "\n"
+        "def _all(cursor):\n"
+        "    return [dict(row) for row in cursor.fetchall()]\n"
+        "\n"
+        "\n"
+        "def schema_available(cursor):\n"
+        "    cursor.execute(\"SELECT to_regclass('mse.gate_publication') AS publication, \"\n"
+        "                   \"to_regclass('mse.gate_decision_set') AS decision_set, \"\n"
+        "                   \"to_regclass('mse.gate_producer_run') AS producer_run, \"\n"
+        "                   \"to_regclass('mse.gate_policy') AS policy\")\n"
+        "    row = _one(cursor)\n"
+        "    if not row or any(value is None for value in row.values()):\n"
+        "        return False\n"
+        "    cursor.execute(\"SELECT contract FROM mse.migration_receipt WHERE version=%s\", (MIGRATION_VERSION,))\n"
+        "    row = _one(cursor)\n"
+        "    return bool(row and row[\"contract\"] == MIGRATION_CONTRACT)\n"
+        "\n"
+        "\n"
+        "def _epoch(value):\n"
+        "    return int(value.timestamp()) if hasattr(value, \"timestamp\") else value\n"
+        "\n"
+        "\n"
+        "def configured_mode(config):\n"
+        "    # RM's catalog param_path is RM_MSE_Mode (top level), unlike N4 inputs.\n"
+        "    mode = config.get(\"RM_MSE_Mode\") if isinstance(config, dict) else None\n"
+        "    return mode.strip().upper() if isinstance(mode, str) else None\n"
+        "\n"
+        "\n"
+        "def session_compatible(current, pinned):\n"
+        "    return bool(pinned and all(current.get(key) == pinned.get(key) for key in SESSION_EQUAL))\n"
+        "\n"
+        "\n"
+        "def decide_symbol(symbol, *, now, owner, health, calendar, sessions, evaluations, policy):\n"
+        "    \"\"\"Pure decision over authoritative rows; every failure has a stable reason.\"\"\"\n"
+        "    result = dict(symbol=symbol, allowed=False, reason=\"NO_ACTIVE_SESSION\", evaluation_id=None,\n"
+        "                  state=\"UNKNOWN\", matrix_row=policy.get(\"matrix_row\") if policy else None)\n"
+        "    deadline = min(now + GRANT_TTL, calendar[\"valid_until_utc\"])\n"
+        "    def deny(reason):\n"
+        "        result[\"reason\"] = reason\n"
+        "        return result, deadline\n"
+        "    if len(sessions) != 1:\n"
+        "        return deny(\"NO_ACTIVE_SESSION\" if not sessions else \"AMBIGUOUS_ACTIVE_SESSION\")\n"
+        "    session = sessions[0]\n"
+        "    deadline = min(deadline, session[\"end_utc\"])\n"
+        "    if (session[\"market_status\"] not in {\"OPEN\", \"EARLY_CLOSE\", \"LATE_OPEN\", \"ADJUSTED\"}\n"
+        "            or any(session.get(key) is None for key in (\"bank_holiday\", \"lead_market_holiday\", \"thin\"))\n"
+        "            or not 0 < session[\"calendar_available_at\"] <= now):\n"
+        "        return deny(\"CALENDAR_UNKNOWN\")\n"
+        "    if not evaluations:\n"
+        "        return deny(\"EVALUATION_MISSING\")\n"
+        "    ev = evaluations[0]\n"
+        "    result.update(state=ev[\"state\"], evaluation_id=digest({key: ev[key] for key in (\n"
+        "        \"env\", \"broker_server\", \"symbol\", \"leg_id\", \"session_start\", \"param_sha256\",\n"
+        "        \"calendar_sha256\", \"clock_sha256\", \"bar_time\", \"instance_id\", \"run_id\", \"owner_epoch\", \"calculation_sha256\")}))\n"
+        "    result.update(bar_time=ev[\"bar_time\"], available_at=ev[\"available_at\"], baseline_count=ev[\"baseline_count\"],\n"
+        "                  calendar_sha256=ev[\"calendar_sha256\"], leg_id=ev[\"leg_id\"], session_start=ev[\"session_start\"])\n"
+        "    if (ev[\"instance_id\"] != owner[\"instance_id\"] or ev[\"run_id\"] != health[\"run_id\"]\n"
+        "            or ev[\"owner_epoch\"] != owner[\"owner_epoch\"]):\n"
+        "        return deny(\"EVALUATION_OLD_RUN\")\n"
+        "    if ev[\"param_sha256\"] != owner[\"param_sha256\"] or ev[\"clock_sha256\"] != owner[\"clock_sha256\"]:\n"
+        "        return deny(\"EVALUATION_CONFIG_MISMATCH\")\n"
+        "    if (ev[\"session_start\"] != session[\"start_utc\"] or ev[\"session_end\"] != session[\"end_utc\"]\n"
+        "            or ev[\"leg_id\"] != session[\"leg_id\"] or not session_compatible(session, ev.get(\"pinned_session\"))\n"
+        "            or not 0 < ev[\"pinned_session\"][\"calendar_available_at\"] <= ev[\"available_at\"]):\n"
+        "        return deny(\"EVALUATION_CALENDAR_MISMATCH\")\n"
+        "    close_at = ev[\"bar_time\"] + 300\n"
+        "    stale_at = min(ev[\"available_at\"], close_at) + CORE_PARAMETERS[\"stale_eval_seconds\"]\n"
+        "    if close_at > now or ev[\"available_at\"] > now or ev[\"available_at\"] < close_at:\n"
+        "        return deny(\"EVALUATION_NOT_AVAILABLE\")\n"
+        "    if now >= stale_at:\n"
+        "        return deny(\"EVALUATION_STALE\")\n"
+        "    deadline = min(deadline, stale_at)\n"
+        "    if ev[\"baseline_count\"] < CORE_PARAMETERS[\"baseline_min\"]:\n"
+        "        return deny(\"BASELINE_NOT_READY\")\n"
+        "    if ev[\"market_status\"] != session[\"market_status\"] or ev[\"thin\"] is not session[\"thin\"]:\n"
+        "        return deny(\"EVALUATION_CALENDAR_MISMATCH\")\n"
+        "    if ev[\"state\"] in {\"UNKNOWN\", \"OFF\"} or ev[\"confidence\"] not in {\"LOW\", \"MED\", \"HIGH\"}:\n"
+        "        return deny(\"STATE_UNKNOWN\")\n"
+        "    if not policy or policy[\"status\"] != \"CONFIRMED\":\n"
+        "        return deny(\"MATRIX_MAPPING_UNRESOLVED\")\n"
+        "    row, state, vol = policy[\"matrix_row\"], ev[\"state\"], ev[\"volatility\"]\n"
+        "    if state in {\"SHOCK\", \"QUIET\", \"WHIPSAW\", \"FORMING\"} or vol == \"SHOCK\":\n"
+        "        return deny(\"MATRIX_STATE_BLOCKED\")\n"
+        "    trend = state in {\"TREND_UP\", \"TREND_DOWN\"}\n"
+        "    breakout_expiry = ev[\"bar_time\"] + 600\n"
+        "    breakout = ev[\"breakout\"] is True and ev[\"bo_dir\"] in {-1, 1} and now < breakout_expiry\n"
+        "    # FDD §10 / RM_MSE_Core.MSE_Decide; directions and size remain diagnostics.\n"
+        "    allowed = ((row == \"F1\" and trend and vol in {\"NORMAL\", \"EXPANDING\"})\n"
+        "               or (row == \"F1_BREAKOUT\" and (trend or breakout) and vol in {\"NORMAL\", \"EXPANDING\"})\n"
+        "               or (row == \"F3\" and (trend or breakout) and vol == \"EXPANDING\"))\n"
+        "    result.update(allowed=allowed, reason=\"MSE_ALLOWED\" if allowed else \"MATRIX_ROW_INELIGIBLE\")\n"
+        "    if allowed and not trend and breakout:\n"
+        "        deadline = min(deadline, breakout_expiry)\n"
+        "    return result, deadline\n"
+        "\n"
+        "\n"
+        "def producer_failure(owner, runtime, config, *, now):\n"
+        "    if not owner or not owner[\"enabled\"]:\n"
+        "        return \"PRODUCER_NOT_REGISTERED\"\n"
+        "    if owner[\"core_config_id\"] != CORE_CONFIG_ID:\n"
+        "        return \"PRODUCER_CONFIG_UNSUPPORTED\"\n"
+        "    if not runtime or runtime[\"status\"] != \"running\" or not 0 <= now - _epoch(runtime[\"last_seen_at\"]) < HEARTBEAT_TTL:\n"
+        "        return \"PRODUCER_HEARTBEAT_STALE\"\n"
+        "    health = runtime.get(\"runtime_json\", {}).get(\"mse\", {})\n"
+        "    if health.get(\"broker_server\") != TARGET[2]:\n"
+        "        return \"PRODUCER_SERVER_MISMATCH\"\n"
+        "    if (runtime.get(\"applied_version_no\") != config[\"active_version_no\"]\n"
+        "            or runtime.get(\"applied_config_hash\") != config[\"config_hash\"]):\n"
+        "        return \"PRODUCER_CONFIG_NOT_APPLIED\"\n"
+        "    if health.get(\"mode\") != \"ENFORCE\":\n"
+        "        return \"PRODUCER_MODE_NOT_APPLIED\"\n"
+        "    if (health.get(\"enforce_capable\") is not True or health.get(\"gate_contract_version\") != GATE_CONTRACT\n"
+        "            or health.get(\"bootstrap_ready\") is not True or not health.get(\"run_id\")):\n"
+        "        return \"PRODUCER_NOT_READY\"\n"
+        "    for key in (\"owner_epoch\", \"param_sha256\", \"clock_sha256\"):\n"
+        "        if health.get(key) != owner[key]:\n"
+        "            return \"PRODUCER_CONFIG_MISMATCH\"\n"
+        "    if health.get(\"calendar_sha256\") != owner[\"holiday_calendar_sha256\"]:\n"
+        "        return \"PRODUCER_CALENDAR_NOT_APPLIED\"\n"
+        "    return None\n"
+        "\n"
+        "\n"
+        "def renew_producer(cursor, packet):\n"
+        "    \"\"\"Bind fresh telemetry to a fenced producer run; delayed retries cannot renew.\n"
+        "\n"
+        "    A new run may claim only after the previous lease expires. A retired run can\n"
+        "    never return, even if its terminal instance and owner epoch are unchanged.\n"
+        "    The transition uses one scope lock, and leaves all calculation rows intact.\n"
+        "    \"\"\"\n"
+        "    if packet.get(\"kind\") != \"health\" or packet.get(\"source\") != \"rm_controller\":\n"
+        "        return\n"
+        "    health = packet[\"payload\"].get(\"status\", {})\n"
+        "    if (not isinstance(health, dict) or health.get(\"mode\") != \"ENFORCE\" or health.get(\"gate_contract_version\") != GATE_CONTRACT\n"
+        "            or health.get(\"run_id\") != packet[\"run_id\"] or not schema_available(cursor)):\n"
+        "        return\n"
+        "    scope = tuple(packet[key] for key in (\"env\", \"account_login\", \"broker_server\"))\n"
+        "    if scope != TARGET:\n"
+        "        return\n"
+        "    cursor.execute(\"SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now_utc\")\n"
+        "    now = _one(cursor)[\"now_utc\"]\n"
+        "    at = packet[\"payload\"][\"at_utc\"]\n"
+        "    if not now-HEARTBEAT_TTL < at <= now+30:\n"
+        "        return\n"
+        "    cursor.execute(\"SELECT pg_advisory_xact_lock(13008411,1005)\")\n"
+        "    cursor.execute(\"SELECT * FROM mse.observe_owner WHERE env=%s AND account_login=%s AND broker_server=%s FOR SHARE\", scope)\n"
+        "    owner = _one(cursor)\n"
+        "    if (not owner or not owner[\"enabled\"] or owner[\"instance_id\"] != packet[\"instance_id\"]\n"
+        "            or owner[\"owner_epoch\"] != health.get(\"owner_epoch\")):\n"
+        "        return\n"
+        "    cursor.execute(\"SELECT * FROM mse.gate_producer_run WHERE env=%s AND account_login=%s AND broker_server=%s \"\n"
+        "                   \"AND instance_id=%s AND owner_epoch=%s ORDER BY generation DESC FOR UPDATE\",\n"
+        "                   (*scope, packet[\"instance_id\"], owner[\"owner_epoch\"]))\n"
+        "    runs = _all(cursor)\n"
+        "    seen = next((row for row in runs if row[\"run_id\"] == packet[\"run_id\"]), None)\n"
+        "    if seen and seen[\"retired_at\"] is not None:\n"
+        "        return\n"
+        "    current = next((row for row in runs if row[\"retired_at\"] is None), None)\n"
+        "    until = min(now, at)+HEARTBEAT_TTL\n"
+        "    if current and current[\"run_id\"] != packet[\"run_id\"]:\n"
+        "        if current[\"lease_until\"] > now:\n"
+        "            return\n"
+        "        cursor.execute(\"UPDATE mse.gate_producer_run SET retired_at=%s WHERE generation=%s\", (now, current[\"generation\"]))\n"
+        "        current = None\n"
+        "    if current:\n"
+        "        if packet[\"sequence\"] <= current[\"last_sequence\"] or at < current[\"last_at\"]:\n"
+        "            return\n"
+        "        cursor.execute(\"UPDATE mse.gate_producer_run SET lease_until=%s,last_sequence=%s,last_at=%s \"\n"
+        "                       \"WHERE generation=%s\", (until, packet[\"sequence\"], at, current[\"generation\"]))\n"
+        "    else:\n"
+        "        cursor.execute(\"INSERT INTO mse.gate_producer_run(env,account_login,broker_server,instance_id,owner_epoch,run_id,\"\n"
+        "                       \"lease_until,last_sequence,last_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)\",\n"
+        "                       (*scope, packet[\"instance_id\"], owner[\"owner_epoch\"], packet[\"run_id\"], until, packet[\"sequence\"], at))\n"
+        "\n"
+        "\n"
+        "def activation_error(cursor, account):\n"
+        "    \"\"\"Before publishing ENFORCE, every explicitly enrolled active client is ready.\"\"\"\n"
+        "    cursor.execute(\"SELECT s.bot_kind,s.current_instance_id,s.current_run_id,r.status,r.runtime_json,\"\n"
+        "                   \"r.last_seen_at>=now()-interval '120 seconds' AS fresh \"\n"
+        "                   \"FROM bot_param.rm_sl_instance_slot s LEFT JOIN bot_param.bot_runtime_status r \"\n"
+        "                   \"ON r.env=s.env AND r.account_login=s.account_login AND r.instance_id=s.current_instance_id \"\n"
+        "                   \"AND r.bot_kind=s.bot_kind AND r.bot_id=s.bot_id AND r.source_id=s.source_id \"\n"
+        "                   \"WHERE s.env='prod' AND s.account_login=%s AND s.broker_server=%s AND s.bot_kind=ANY(%s)\",\n"
+        "                   (account, TARGET[2], [f\"n{i}\" for i in range(4,14)]))\n"
+        "    rows = _all(cursor)\n"
+        "    if {row[\"bot_kind\"] for row in rows} != {f\"n{i}\" for i in range(4,14)}:\n"
+        "        return \"ENFORCE requires the registered N4-N13 client inventory\"\n"
+        "    for row in rows:\n"
+        "        gate = (row.get(\"runtime_json\") or {}).get(\"mse_gate\") or {}\n"
+        "        if (row[\"status\"] != \"running\" or row[\"fresh\"] is not True or gate.get(\"capable\") is not True\n"
+        "                or gate.get(\"required\") is not True or type(gate.get(\"client_revision\")) is not int or gate[\"client_revision\"] < 1\n"
+        "                or gate.get(\"contract_version\") != GATE_CONTRACT or gate.get(\"run_id\") != row[\"current_run_id\"]):\n"
+        "            return \"ENFORCE requires fresh mse_gate_v1 clients for every registered N4-N13 instance\"\n"
+        "    enrolled = {(row[\"bot_kind\"], row[\"current_instance_id\"]) for row in rows}\n"
+        "    cursor.execute(\"SELECT bot_kind,instance_id FROM bot_param.bot_runtime_status \"\n"
+        "                   \"WHERE env='prod' AND account_login=%s AND status='running' \"\n"
+        "                   \"AND last_seen_at>=now()-interval '120 seconds' AND bot_kind<>'rm_controller'\", (account,))\n"
+        "    if any((row[\"bot_kind\"], row[\"instance_id\"]) not in enrolled for row in _all(cursor)):\n"
+        "        return \"ENFORCE refuses an unregistered or unsupported live bot instance\"\n"
+        "    return None\n"
+        "\n"
+        "\n"
+        "def _record(cursor, response, context):\n"
+        "    body = {key: value for key, value in response.items() if key not in {\"server_time\", \"expires_at\"}}\n"
+        "    evidence = dict(response=body, context=context)\n"
+        "    sha = digest(evidence)\n"
+        "    cursor.execute(\"INSERT INTO mse.gate_decision_set(decision_sha256,account_login,env,broker_server,bot_kind,instance_id,body) \"\n"
+        "                   \"VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb) ON CONFLICT(decision_sha256) DO NOTHING\",\n"
+        "                   (sha, response[\"account_login\"], response[\"env\"], response[\"broker_server\"],\n"
+        "                    response[\"bot_kind\"], response[\"instance_id\"], canonical_json(evidence)))\n"
+        "    cursor.execute(\"INSERT INTO mse.gate_publication(decision_sha256,issued_at,expires_at) VALUES(%s,%s,%s) RETURNING id\",\n"
+        "                   (sha, response[\"server_time\"], response[\"expires_at\"]))\n"
+        "    response[\"publication_id\"] = _one(cursor)[\"id\"]\n"
+        "    response[\"decision_sha256\"] = sha\n"
+        "    return response\n"
+        "\n"
+        "\n"
+        "def read_gate(cursor, payload):\n"
+        "    validate_gate_request(payload)\n"
+        "    if not schema_available(cursor):\n"
+        "        raise MSEUnavailable(\"MSE ENFORCE migration is not installed\")\n"
+        "    scope = (payload[\"env\"], payload[\"account_login\"], payload[\"broker_server\"])\n"
+        "    cursor.execute(\"SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now_utc\")\n"
+        "    now = _one(cursor)[\"now_utc\"]\n"
+        "    # Slot enrollment is explicit and survives legitimate restarts. A heartbeat\n"
+        "    # alone cannot enroll a new consumer or revive a retired instance.\n"
+        "    cursor.execute(\"SELECT s.current_run_id FROM bot_param.rm_sl_instance_slot s \"\n"
+        "                   \"JOIN bot_param.rm_sl_instance_run r ON r.env=s.env AND r.account_login=s.account_login \"\n"
+        "                   \"AND r.broker_server=s.broker_server AND r.bot_kind=s.bot_kind AND r.instance_id=s.current_instance_id \"\n"
+        "                   \"AND r.run_id=s.current_run_id AND r.retired_at IS NULL \"\n"
+        "                   \"WHERE s.env=%s AND s.account_login=%s AND s.broker_server=%s AND s.bot_kind=%s \"\n"
+        "                   \"AND s.bot_id=%s AND s.source_id=%s AND s.current_instance_id=%s AND s.current_run_id=%s\",\n"
+        "                   (*scope, payload[\"bot_kind\"], payload[\"bot_id\"], payload[\"source_id\"], payload[\"instance_id\"], payload[\"run_id\"]))\n"
+        "    if len(_all(cursor)) != 1:\n"
+        "        raise MSEDenied(\"MSE consumer is not the exact registered current instance\")\n"
+        "    cursor.execute(\"SELECT c.active_version_no,c.config_hash,v.config_json FROM bot_param.bot_config_current c \"\n"
+        "                   \"JOIN bot_param.bot_config_version v ON v.config_version_id=c.active_config_id \"\n"
+        "                   \"WHERE c.env=%s AND c.account_login=%s AND c.bot_kind='rm_controller' AND c.bot_id='rm_controller'\",\n"
+        "                   scope[:2])\n"
+        "    configs = _all(cursor)\n"
+        "    config = configs[0] if len(configs) == 1 else None\n"
+        "    mode = configured_mode(config[\"config_json\"]) if config else None\n"
+        "    response = dict(schema_version=1, **{key: payload[key] for key in IDENTITY},\n"
+        "                    mode=mode if mode in {\"OFF\", \"OBSERVE\", \"ENFORCE\"} else \"ENFORCE\",\n"
+        "                    server_time=now, expires_at=now+GRANT_TTL, allowed=True, reason=\"MSE_READY\", decisions=[])\n"
+        "    context = dict(policy_version=POLICY_VERSION, config_version=config[\"active_version_no\"] if config else None)\n"
+        "    def finish_failure(reason):\n"
+        "        response.update(allowed=False, reason=reason, decisions=[dict(symbol=symbol, allowed=False,\n"
+        "                        reason=reason, evaluation_id=None, state=\"UNKNOWN\") for symbol in sorted(payload[\"symbols\"])])\n"
+        "        return _record(cursor, response, context)\n"
+        "    if mode not in {\"OFF\", \"OBSERVE\", \"ENFORCE\"}:\n"
+        "        return finish_failure(\"MSE_CONFIG_UNAVAILABLE\")\n"
+        "    if mode in {\"OFF\", \"OBSERVE\"}:\n"
+        "        response.update(reason=\"MSE_\"+mode, decisions=[dict(symbol=symbol, allowed=True,\n"
+        "                        reason=\"MSE_\"+mode, evaluation_id=None, state=\"UNKNOWN\") for symbol in sorted(payload[\"symbols\"])])\n"
+        "        return _record(cursor, response, context)\n"
+        "    cursor.execute(\"SELECT * FROM mse.observe_owner WHERE env=%s AND account_login=%s AND broker_server=%s\", scope)\n"
+        "    owner = _one(cursor)\n"
+        "    runtime = None\n"
+        "    if owner:\n"
+        "        cursor.execute(\"SELECT * FROM bot_param.bot_runtime_status WHERE env=%s AND account_login=%s \"\n"
+        "                       \"AND instance_id=%s AND bot_kind='rm_controller' AND bot_id='rm_controller' AND source_id='rm'\",\n"
+        "                       (*scope[:2], owner[\"instance_id\"]))\n"
+        "        runtime = _one(cursor)\n"
+        "    failure = producer_failure(owner, runtime, config, now=now)\n"
+        "    if failure:\n"
+        "        return finish_failure(failure)\n"
+        "    health = runtime[\"runtime_json\"][\"mse\"]\n"
+        "    cursor.execute(\"SELECT * FROM mse.gate_producer_run WHERE env=%s AND account_login=%s AND broker_server=%s \"\n"
+        "                   \"AND instance_id=%s AND owner_epoch=%s AND retired_at IS NULL\",\n"
+        "                   (*scope, owner[\"instance_id\"], owner[\"owner_epoch\"]))\n"
+        "    producer = _one(cursor)\n"
+        "    if not producer or producer[\"run_id\"] != health[\"run_id\"] or producer[\"lease_until\"] <= now:\n"
+        "        return finish_failure(\"PRODUCER_RUN_NOT_CURRENT\")\n"
+        "    context.update(owner_epoch=owner[\"owner_epoch\"], producer_instance_id=owner[\"instance_id\"],\n"
+        "                   run_id=health[\"run_id\"], param_sha256=owner[\"param_sha256\"],\n"
+        "                   clock_sha256=owner[\"clock_sha256\"], calendar_sha256=owner[\"holiday_calendar_sha256\"])\n"
+        "    response[\"expires_at\"] = min(response[\"expires_at\"], _epoch(runtime[\"last_seen_at\"])+HEARTBEAT_TTL, producer[\"lease_until\"])\n"
+        "    cursor.execute(\"SELECT * FROM mse.holiday_calendar_version WHERE account_login=%s AND env=%s \"\n"
+        "                   \"AND broker_server=%s AND calendar_sha256=%s\", (scope[1], scope[0], scope[2], owner[\"holiday_calendar_sha256\"]))\n"
+        "    calendar = _one(cursor)\n"
+        "    if (not calendar or not calendar[\"published_at_utc\"] <= now < calendar[\"valid_until_utc\"]\n"
+        "            or not calendar[\"coverage_from_utc\"] <= now < calendar[\"coverage_to_utc\"]\n"
+        "            or calendar[\"base_calendar_sha256\"] != owner[\"calendar_sha256\"]):\n"
+        "        return finish_failure(\"CALENDAR_EXPIRED_OR_MISMATCHED\")\n"
+        "    cursor.execute(\"SELECT * FROM mse.gate_policy WHERE policy_version=%s AND account_login=%s AND env=%s \"\n"
+        "                   \"AND broker_server=%s AND bot_kind=%s\", (POLICY_VERSION, scope[1], scope[0], scope[2], payload[\"bot_kind\"]))\n"
+        "    policy = _one(cursor)\n"
+        "    context[\"policy\"] = policy\n"
+        "    cursor.execute(\"SELECT h.* FROM mse.holiday_session h JOIN mse.param_symbol p ON p.account_login=h.account_login \"\n"
+        "                   \"AND p.env=h.env AND p.symbol=h.symbol AND p.broker_server=%s AND p.param_sha256=%s \"\n"
+        "                   \"WHERE h.account_login=%s AND h.env=%s AND h.calendar_sha256=%s AND h.symbol=ANY(%s) \"\n"
+        "                   \"AND h.start_utc<=%s AND h.end_utc>%s ORDER BY h.symbol,h.start_utc\",\n"
+        "                   (scope[2], owner[\"param_sha256\"], scope[1], scope[0], owner[\"holiday_calendar_sha256\"], payload[\"symbols\"], now, now))\n"
+        "    sessions = _all(cursor)\n"
+        "    cursor.execute(\"SELECT DISTINCT ON(e.symbol,e.leg_id,e.session_start) e.*,to_jsonb(h) AS pinned_session \"\n"
+        "                   \"FROM mse.eval e JOIN mse.holiday_session h ON h.account_login=e.account_login AND h.env=e.env \"\n"
+        "                   \"AND h.calendar_sha256=e.calendar_sha256 AND h.symbol=e.symbol AND h.leg_id=e.leg_id AND h.start_utc=e.session_start \"\n"
+        "                   \"WHERE e.env=%s AND e.account_login=%s AND e.broker_server=%s AND e.symbol=ANY(%s) \"\n"
+        "                   \"AND e.session_start<=%s AND e.session_end>%s \"\n"
+        "                   \"ORDER BY e.symbol,e.leg_id,e.session_start,e.bar_time DESC,e.received_at DESC\",\n"
+        "                   (*scope, payload[\"symbols\"], now, now))\n"
+        "    evaluations = _all(cursor)\n"
+        "    for symbol in sorted(payload[\"symbols\"]):\n"
+        "        active = [row for row in sessions if row[\"symbol\"] == symbol]\n"
+        "        evidence = [row for row in evaluations if row[\"symbol\"] == symbol and\n"
+        "                    (not active or (row[\"leg_id\"], row[\"session_start\"]) == (active[0][\"leg_id\"], active[0][\"start_utc\"]))]\n"
+        "        decision, expires = decide_symbol(symbol, now=now, owner=owner, health=health, calendar=calendar,\n"
+        "                                           sessions=active, evaluations=evidence, policy=policy)\n"
+        "        response[\"decisions\"].append(decision)\n"
+        "        if decision[\"allowed\"]:\n"
+        "            response[\"expires_at\"] = min(response[\"expires_at\"], expires)\n"
+        "    return _record(cursor, response, context)\n"
+    ),
 }
 _API_EMBEDDED_CANONICAL_SYMBOLS = ('AUDJPY', 'AUDUSD', 'AUS200', 'CHINA50', 'DE40', 'ES35', 'EURAUD', 'EURGBP', 'EURHKD', 'EURJPY', 'EURUSD', 'F40', 'GBPJPY', 'GBPUSD', 'HK50', 'IT40', 'JP225', 'NZDUSD', 'STOXX50', 'UK100', 'US2000', 'US30', 'US500', 'USDCAD', 'USDCHF', 'USDCNH', 'USDJPY', 'USDSEK', 'USTEC', 'XAGUSD', 'XAUUSD', 'XBRUSD')
 
@@ -7715,7 +8084,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.28-mse-integrated-calendar"
+CODE_VERSION = "v1.29-mse-enforce"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -17066,11 +17435,16 @@ from _opt_bot_api_embedded.mse_holiday_store import (
 )
 from _opt_bot_api_embedded.mse_telemetry_contract import validate_telemetry as _mse_validate_telemetry
 from _opt_bot_api_embedded.mse_telemetry_store import ingest_telemetry as _mse_ingest_telemetry
+from _opt_bot_api_embedded.mse_gate import (
+    validate_gate_request as _mse_validate_gate, read_gate as _mse_read_gate,
+    schema_available as _mse_gate_schema_available,
+    renew_producer as _mse_renew_producer, activation_error as _mse_gate_activation_error,
+)
 
 
-def _mse_form_capability_error(cursor, account):
+def _mse_form_capability_error(cursor, account, enforce=False):
     if type(account) is not int or account != 13008411:
-        return "MSE OBSERVE is currently scoped to account 13008411"
+        return "MSE is currently scoped to account 13008411"
     cursor.execute("""SELECT status,runtime_json,
         last_seen_at >= now()-interval '120 seconds' AS heartbeat_fresh
         FROM bot_param.bot_runtime_status WHERE env='prod' AND account_login=%s
@@ -17088,16 +17462,23 @@ def _mse_form_capability_error(cursor, account):
         match = re.fullmatch(r"([0-9]+)\.([0-9]+)(?:\.[0-9]+)?", version)
         if (peer.get("status") != "running" or peer.get("heartbeat_fresh") is not True
                 or not match or tuple(map(int, match.groups())) < (2, 10)
-                or not isinstance(mse, dict) or mse.get("mode") not in {"OFF", "OBSERVE"}
-                or mse.get("enforce_capable") is not False or mse.get("holidays_capable") is not True):
+                or not isinstance(mse, dict) or mse.get("mode") not in {"OFF", "OBSERVE", "ENFORCE"}
+                or type(mse.get("enforce_capable")) is not bool or mse.get("holidays_capable") is not True):
             return "Every fresh RM controller must support the holiday OBSERVE contract (2.10+)"
+        if enforce and (tuple(map(int, match.groups())) < (2, 16)
+                        or mse.get("gate_contract_version") != "mse_gate_v1"):
+            return "ENFORCE requires every fresh RM controller to support mse_gate_v1 (2.16+)"
+    if enforce and not _mse_gate_schema_available(cursor):
+        return "ENFORCE requires the explicit MSE migration 005"
+    if enforce:
+        return _mse_gate_activation_error(cursor, account)
     return None
 
 
 def _mse_mode_form_error(cursor, account, raw):
-    if not isinstance(raw, str) or raw.strip().upper() not in {"OFF", "OBSERVE"}:
-        return "RM_MSE_Mode supports OFF or OBSERVE only"
-    return _mse_form_capability_error(cursor, account)
+    if not isinstance(raw, str) or raw.strip().upper() not in {"OFF", "OBSERVE", "ENFORCE"}:
+        return "RM_MSE_Mode supports OFF, OBSERVE or ENFORCE"
+    return _mse_form_capability_error(cursor, account, enforce=raw.strip().upper() == "ENFORCE")
 
 
 _mse_previous_account_scale_rows = config_ui_account_scale_rows
@@ -17127,14 +17508,19 @@ def _mse_db_operation(payload, bootstrap):
     try:
         connection = config_ui_conn()
         connection.set_session(readonly=readonly, autocommit=False,
-                               isolation_level="REPEATABLE READ" if readonly else "READ COMMITTED")
+                               isolation_level="REPEATABLE READ" if readonly or bootstrap == "gate" else "READ COMMITTED")
         with connection.cursor(cursor_factory=DictCursor) as cursor:
             cursor.execute("SET LOCAL statement_timeout = '1000ms'")
             cursor.execute("SET LOCAL lock_timeout = '250ms'")
             operation = _mse_holiday_refresh if bootstrap == "holiday_refresh" else {True: _mse_read_bootstrap, False: _mse_ingest_packet,
                          "holiday_status": _mse_holiday_status, "holiday_ingest": _mse_holiday_ingest,
-                         "telemetry": _mse_ingest_telemetry}[bootstrap]
+                         "telemetry": _mse_ingest_telemetry, "gate": _mse_read_gate}[bootstrap]
             result = operation(cursor, payload)
+            if bootstrap == "telemetry":
+                _mse_renew_producer(cursor, payload)
+            if bootstrap is True:
+                available = _mse_gate_schema_available(cursor)
+                result.update(gate_contract_version="mse_gate_v1", enforcement_available=available)
         if readonly:
             connection.rollback()
         else:
@@ -17187,7 +17573,7 @@ async def _mse_request(request, bootstrap):
     try:
         validator = _mse_holiday_validate_refresh if bootstrap == "holiday_refresh" else {True: _mse_validate_bootstrap, False: _mse_validate_identity,
                      "holiday_status": _mse_holiday_validate_status, "holiday_ingest": _mse_holiday_validate_ingest,
-                     "telemetry": _mse_validate_telemetry}[bootstrap]
+                     "telemetry": _mse_validate_telemetry, "gate": _mse_validate_gate}[bootstrap]
         validator(payload)
     except _MSEError as exc:
         return JSONResponse(status_code=exc.status_code, content={"ok": False, "error": str(exc)})
@@ -17222,4 +17608,9 @@ async def mse_holiday_refresh(request: Request):
 @app.post("/mse/telemetry")
 async def mse_telemetry(request: Request):
     return await _mse_request(request, "telemetry")
+
+
+@app.post("/bot-runtime/mse/gate")
+async def bot_runtime_mse_gate(request: Request):
+    return await _mse_request(request, "gate")
 # END MSE OBSERVE CANDIDATE ROUTES
