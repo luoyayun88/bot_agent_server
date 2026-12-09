@@ -6574,6 +6574,11 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "\n"
         "def project_calendar(base_sessions, snapshots, exceptions, *, published_at_utc):\n"
         "    integer(published_at_utc, \"published_at_utc\", 1)\n"
+        "    # One country/date is shared by many symbols. Compute its evidence once,\n"
+        "    # rather than scanning every receipt for every session in a publication.\n"
+        "    by_country, observations_cache = {}, {}\n"
+        "    for snapshot in snapshots:\n"
+        "        by_country.setdefault(snapshot[\"country_code\"], []).append(snapshot)\n"
         "    overrides = {}\n"
         "    for item in exceptions:\n"
         "        required = {\"symbol\", \"session_date\", \"leg_id\", \"market_status\", \"start_utc\", \"end_utc\", \"source_kind\", \"source_ref\", \"published_at_utc\", \"confirmed\"}\n"
@@ -6607,7 +6612,9 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "        relevant = sorted(set(SYMBOL_COUNTRIES[symbol]) | {leading})\n"
         "        observations = {}\n"
         "        for country in relevant:\n"
-        "            value, source_ids, _ = _country_day(snapshots, country, day, published_at_utc)\n"
+        "            if (country, day) not in observations_cache:\n"
+        "                observations_cache[country, day] = _country_day(by_country.get(country, ()), country, day, published_at_utc)\n"
+        "            value, source_ids, _ = observations_cache[country, day]\n"
         "            observations[country] = value\n"
         "            used.update(source_ids)\n"
         "        bank = _or_unknown([observations[country] for country in SYMBOL_COUNTRIES[symbol]])\n"
@@ -6660,12 +6667,22 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "from __future__ import annotations\n"
         "\n"
         "from datetime import datetime, timezone\n"
-        "from _opt_bot_api_embedded.mse_runtime_contract import MSEError, MSEDenied, MSEConflict, MSEUnavailable, canonical_json, digest, integer, sha256, text\n"
+        "from _opt_bot_api_embedded.mse_runtime_contract import MSEError, MSEDenied, MSEConflict, MSEUnavailable, canonical_json, digest, integer, sha256, text, validate_identity, IDENTITY_FIELDS, CORE_CONFIG_ID\n"
         "from _opt_bot_api_embedded.mse_holiday_contract import validate_status, validate_holidays, MAX_EVENTS, MAX_PACKET_BYTES\n"
         "from _opt_bot_api_embedded.mse_holiday_calendar import project_calendar, mapping_document, MAPPING_VERSION\n"
         "\n"
         "MIGRATION_VERSION = \"003_mse_holidays\"\n"
         "MIGRATION_CONTRACT = \"mse_holidays_v1_20261208\"\n"
+        "EMBEDDED_COLLECTOR_ID = \"rm-mt5-holidays\"\n"
+        "EMBEDDED_COLLECTOR_INSTANCE = \"rm-calendar-13008411\"\n"
+        "EMBEDDED_RM_INSTANCE = \"rm_controller:13008411:rm\"\n"
+        "REFRESH_MIN_SECONDS = 900\n"
+        "REFRESH_VALID_SECONDS = 86400\n"
+        "REFRESH_RENEW_BEFORE_SECONDS = 21600\n"
+        "REFRESH_MAX_SESSIONS = 10000\n"
+        "REFRESH_MAX_SOURCES = 20000\n"
+        "REFRESH_MAX_SOURCE_BYTES = 16 * 1024 * 1024\n"
+        "SESSION_FIELDS = (\"symbol\", \"session_date\", \"leg_id\", \"start_utc\", \"end_utc\", \"prior_utc\", \"nominal_start_utc\", \"nominal_end_utc\", \"market_status\", \"bank_holiday\", \"lead_market_holiday\", \"thin\", \"baseline_eligible\", \"holiday_reasons\", \"calendar_available_at\")\n"
         "\n"
         "\n"
         "def _one(cursor):\n"
@@ -6705,8 +6722,19 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "def collector_status(cursor, payload):\n"
         "    identity = validate_status(payload)\n"
         "    registered = _collector(cursor, identity)\n"
-        "    return {\"ok\": True, \"registered\": registered, \"max_events\": MAX_EVENTS, \"max_packet_bytes\": MAX_PACKET_BYTES,\n"
+        "    cursor.execute(\"SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now_utc\")\n"
+        "    now = _one(cursor)[\"now_utc\"]\n"
+        "    result = {\"ok\": True, \"registered\": registered, \"max_events\": MAX_EVENTS, \"max_packet_bytes\": MAX_PACKET_BYTES,\n"
+        "            \"server_utc\": now, \"auto_refresh_capable\": True,\n"
+        "            \"refresh_min_seconds\": REFRESH_MIN_SECONDS,\n"
         "            \"reason\": \"REGISTERED\" if registered else \"NOT_REGISTERED\"}\n"
+        "    if registered and identity[\"collector_id\"] == EMBEDDED_COLLECTOR_ID and identity[\"instance_id\"] == EMBEDDED_COLLECTOR_INSTANCE:\n"
+        "        cursor.execute(\"SELECT owner_epoch FROM mse.observe_owner WHERE env=%s AND broker_server=%s AND account_login=%s AND instance_id=%s AND enabled=true AND core_config_id=%s\",\n"
+        "                       (identity[\"env\"], identity[\"broker_server\"], identity[\"account_login\"], EMBEDDED_RM_INSTANCE, CORE_CONFIG_ID))\n"
+        "        owner = _one(cursor)\n"
+        "        if owner:\n"
+        "            result[\"rm_owner_epoch\"] = owner[\"owner_epoch\"]\n"
+        "    return result\n"
         "\n"
         "\n"
         "def ingest_holidays(cursor, payload):\n"
@@ -6800,7 +6828,8 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "              \"calendar_source\": \"MT5_HOLIDAYS+BROKER_EXCEPTIONS\", \"calendar_status\": \"COMPLETE\" if known == len(sessions) else \"PARTIAL\" if known else \"UNKNOWN\",\n"
         "              \"mapping\": mapping_document(), \"used_snapshots\": used,\n"
         "              \"provenance\": {\"mapping_version\": MAPPING_VERSION, \"source_date_basis\": \"MT5_SERVER_DATE\",\n"
-        "                             \"fetched_clock\": \"TERMINAL_TIMEGMT\", \"knowledge_clock\": \"API_RECEIVED_UTC\",\n"
+        "                             \"fetched_clock\": \"PRODUCER_REPORTED_UTC\", \"knowledge_clock\": \"API_RECEIVED_UTC\",\n"
+        "                             \"negative_coverage_checked_at_utc\": published,\n"
         "                             \"source_count\": len(snapshots), \"source_complete_count\": sum(row[\"status\"] == \"COMPLETE\" for row in snapshots),\n"
         "                             \"source_received_min\": min((row[\"received_at_utc\"] for row in snapshots), default=None),\n"
         "                             \"source_received_max\": max((row[\"received_at_utc\"] for row in snapshots), default=None),\n"
@@ -6814,6 +6843,11 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "    if not holiday_schema_available(cursor):\n"
         "        raise MSEUnavailable(\"MSE holiday migration is not installed\")\n"
         "    result = prepare_publication(cursor, document)\n"
+        "    return _write_publication(cursor, result)\n"
+        "\n"
+        "\n"
+        "def _write_publication(cursor, result):\n"
+        "    \"\"\"Store a fully derived calendar in the caller's transaction.\"\"\"\n"
         "    scope = (result[\"account_login\"], result[\"env\"], result[\"calendar_sha256\"])\n"
         "    cursor.execute(\"SELECT calendar_sha256 FROM mse.holiday_calendar_version WHERE account_login=%s AND env=%s AND calendar_sha256=%s\", scope)\n"
         "    if _one(cursor):\n"
@@ -6824,11 +6858,128 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "        raise MSEError(\"calendar publication timestamp must reflect the current database clock; backdating is forbidden\")\n"
         "    fields = (\"account_login\", \"env\", \"broker_server\", \"calendar_sha256\", \"base_calendar_sha256\", \"published_at_utc\", \"valid_until_utc\", \"coverage_from_utc\", \"coverage_to_utc\", \"calendar_source\", \"calendar_status\", \"expected_rows\")\n"
         "    cursor.execute(\"INSERT INTO mse.holiday_calendar_version(\" + \",\".join(fields) + \",mapping_version,source_snapshots,exceptions,provenance) VALUES(\" + \",\".join([\"%s\"] * len(fields)) + \",%s,%s::jsonb,%s::jsonb,%s::jsonb)\", (*[result[name] for name in fields], MAPPING_VERSION, canonical_json(result[\"source_snapshots\"]), canonical_json(result[\"exceptions\"]), canonical_json(result[\"provenance\"])))\n"
-        "    names = (\"symbol\", \"session_date\", \"leg_id\", \"start_utc\", \"end_utc\", \"prior_utc\", \"nominal_start_utc\", \"nominal_end_utc\", \"market_status\", \"bank_holiday\", \"lead_market_holiday\", \"thin\", \"baseline_eligible\", \"holiday_reasons\", \"calendar_available_at\")\n"
-        "    sql = \"INSERT INTO mse.holiday_session(account_login,env,calendar_sha256,\" + \",\".join(names) + \") VALUES(\" + \",\".join([\"%s\"] * (len(names) + 3)) + \")\"\n"
-        "    for row in result[\"sessions\"]:\n"
-        "        cursor.execute(sql, (*scope, *[row[name] for name in names]))\n"
+        "    names = SESSION_FIELDS\n"
+        "    sql = \"INSERT INTO mse.holiday_session(account_login,env,calendar_sha256,\" + \",\".join(names) + \") VALUES\"\n"
+        "    row_sql = \"(\" + \",\".join([\"%s\"] * (len(names) + 3)) + \")\"\n"
+        "    # Bound each statement, without thousands of network round trips. Deferred\n"
+        "    # schema constraints still reject an incomplete edition at commit.\n"
+        "    for offset in range(0, len(result[\"sessions\"]), 128):\n"
+        "        batch = result[\"sessions\"][offset:offset + 128]\n"
+        "        values = [value for row in batch for value in (*scope, *[row[name] for name in names])]\n"
+        "        cursor.execute(sql + \",\".join([row_sql] * len(batch)), values)\n"
         "    return {\"ok\": True, \"duplicate\": False, \"calendar_sha256\": result[\"calendar_sha256\"], \"sessions\": len(result[\"sessions\"]), \"activated\": False}\n"
+        "\n"
+        "\n"
+        "def validate_refresh(payload):\n"
+        "    \"\"\"Only the exact registered RM may refresh its embedded collector data.\"\"\"\n"
+        "    identity = validate_identity(payload)\n"
+        "    if set(payload) != IDENTITY_FIELDS | {\"owner_epoch\", \"collector_id\", \"collector_instance_id\"}:\n"
+        "        raise MSEError(\"unexpected holiday refresh fields\")\n"
+        "    integer(payload[\"owner_epoch\"], \"owner_epoch\", 1)\n"
+        "    if (identity.instance_id != EMBEDDED_RM_INSTANCE or\n"
+        "            payload[\"collector_id\"] != EMBEDDED_COLLECTOR_ID or\n"
+        "            payload[\"collector_instance_id\"] != EMBEDDED_COLLECTOR_INSTANCE):\n"
+        "        raise MSEDenied(\"holiday refresh requires the exact embedded RM collector identity\")\n"
+        "    return identity\n"
+        "\n"
+        "\n"
+        "def _preserve_calendar_knowledge(result, previous_rows, previous_sha, now):\n"
+        "    \"\"\"Retain real knowledge times and the previous edition's active freezes.\"\"\"\n"
+        "    old = {(row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"]): row for row in previous_rows}\n"
+        "    unchanged = frozen = 0\n"
+        "    for row in result[\"sessions\"]:\n"
+        "        prior = old.get((row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"]))\n"
+        "        if prior is None:\n"
+        "            continue\n"
+        "        if prior[\"prior_utc\"] <= now < prior[\"end_utc\"]:\n"
+        "            row.update({name: prior[name] for name in SESSION_FIELDS})\n"
+        "            row[\"calendar_status\"] = prior[\"calendar_status\"]\n"
+        "            frozen += 1\n"
+        "        elif all(row[name] == prior[name] for name in SESSION_FIELDS if name != \"calendar_available_at\"):\n"
+        "            row[\"calendar_available_at\"] = prior[\"calendar_available_at\"]\n"
+        "            unchanged += 1\n"
+        "    known = sum(row[\"bank_holiday\"] is not None and row[\"lead_market_holiday\"] is not None for row in result[\"sessions\"])\n"
+        "    result[\"calendar_status\"] = \"COMPLETE\" if known == len(result[\"sessions\"]) else \"PARTIAL\" if known else \"UNKNOWN\"\n"
+        "    result[\"provenance\"].update(refresh_previous_sha256=previous_sha,\n"
+        "                                unchanged_knowledge_rows=unchanged, frozen_session_rows=frozen,\n"
+        "                                refresh_policy=\"embedded_rm_v1\")\n"
+        "    result.pop(\"calendar_sha256\", None)\n"
+        "    result[\"calendar_sha256\"] = digest(result)\n"
+        "    return result\n"
+        "\n"
+        "\n"
+        "def refresh_calendar(cursor, payload):\n"
+        "    \"\"\"Bounded publication + owner binding, atomically; never changes risk state.\n"
+        "\n"
+        "    A lost HTTP response is harmless: the locked owner points to the committed\n"
+        "    edition and a retry observes its throttle. The caller commits or rolls back.\n"
+        "    Neither this endpoint nor status registers/enables any owner.\n"
+        "    \"\"\"\n"
+        "    identity = validate_refresh(payload)\n"
+        "    if not holiday_schema_available(cursor):\n"
+        "        raise MSEUnavailable(\"MSE holiday migration is not installed\")\n"
+        "    cursor.execute(\"SELECT * FROM mse.observe_owner WHERE env=%s AND broker_server=%s FOR UPDATE\", identity.scope)\n"
+        "    owner = _one(cursor)\n"
+        "    if owner is None or not owner[\"enabled\"] or owner[\"account_login\"] != identity.account_login or owner[\"instance_id\"] != identity.instance_id:\n"
+        "        raise MSEDenied(\"holiday refresh requires the enabled registered RM owner\")\n"
+        "    if owner[\"owner_epoch\"] != payload[\"owner_epoch\"]:\n"
+        "        raise MSEConflict(\"MSE owner epoch changed; bootstrap again\")\n"
+        "    if owner[\"core_config_id\"] != CORE_CONFIG_ID:\n"
+        "        raise MSEUnavailable(\"registered MSE core config is unsupported\")\n"
+        "    collector = dict(env=identity.env, account_login=identity.account_login, broker_server=identity.broker_server,\n"
+        "                     collector_id=payload[\"collector_id\"], instance_id=payload[\"collector_instance_id\"])\n"
+        "    if not _collector(cursor, collector, lock=True):\n"
+        "        raise MSEDenied(\"embedded holiday collector is not registered\")\n"
+        "    cursor.execute(\"SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now_utc\")\n"
+        "    now = _one(cursor)[\"now_utc\"]\n"
+        "    scope = (identity.account_login, identity.env)\n"
+        "    previous = published_version(cursor, *scope, owner[\"holiday_calendar_sha256\"], identity.broker_server) if owner.get(\"holiday_calendar_sha256\") else None\n"
+        "    if previous and previous[\"base_calendar_sha256\"] != owner[\"calendar_sha256\"]:\n"
+        "        raise MSEConflict(\"published holiday calendar belongs to another base family\")\n"
+        "\n"
+        "    def response(reason, version, refreshed=False, next_at=None):\n"
+        "        return dict(ok=True, registered=True, refreshed=refreshed, reason=reason,\n"
+        "                    calendar_sha256=version[\"calendar_sha256\"], calendar_valid_until=version[\"valid_until_utc\"],\n"
+        "                    calendar_status=version[\"calendar_status\"], server_utc=now,\n"
+        "                    next_refresh_at=next_at if next_at is not None else now + REFRESH_MIN_SECONDS,\n"
+        "                    auto_refresh_capable=True)\n"
+        "\n"
+        "    if previous and now < previous[\"published_at_utc\"] + REFRESH_MIN_SECONDS and previous[\"valid_until_utc\"] > now:\n"
+        "        return response(\"THROTTLED\", previous, next_at=previous[\"published_at_utc\"] + REFRESH_MIN_SECONDS)\n"
+        "    # The base is an approved, immutable nominal schedule. Do not silently\n"
+        "    # extrapolate exchange/DST rules when its finite coverage runs out.\n"
+        "    cursor.execute(\"SELECT coverage_from_utc,coverage_to_utc,expected_rows FROM mse.session_calendar_version WHERE account_login=%s AND env=%s AND calendar_sha256=%s\", (*scope, owner[\"calendar_sha256\"]))\n"
+        "    base = _one(cursor)\n"
+        "    midnight = now - now % 86400\n"
+        "    if base is None or int(base[\"coverage_from_utc\"].timestamp()) > midnight - 120 * 86400 or int(base[\"coverage_to_utc\"].timestamp()) < midnight + 3 * 86400:\n"
+        "        raise MSEUnavailable(\"BASE_CALENDAR_COVERAGE_EXHAUSTED: approved calendar must cover history 120 days and future 3 days\")\n"
+        "    integer(base[\"expected_rows\"], \"automatic calendar expected_rows\", 1, REFRESH_MAX_SESSIONS)\n"
+        "    # Keep the latest complete and latest failed receipt for each query window.\n"
+        "    # Failed refreshes cannot erase a positive holiday or fabricate clean days.\n"
+        "    cursor.execute(\"SELECT snapshot_sha256,event_bytes FROM (SELECT DISTINCT ON (country_code,coverage_from_date,coverage_to_date,status) snapshot_sha256,octet_length(events::text) AS event_bytes,country_code,coverage_from_date,coverage_to_date,status,received_at_utc,received_order FROM mse.holiday_snapshot WHERE account_login=%s AND env=%s AND broker_server=%s AND received_at_utc<=%s AND coverage_to_date>=%s AND coverage_from_date<=%s ORDER BY country_code,coverage_from_date,coverage_to_date,status,received_at_utc DESC,received_order DESC) candidates ORDER BY snapshot_sha256 LIMIT %s\",\n"
+        "                   (*scope, identity.broker_server, now, base[\"coverage_from_utc\"].date(), base[\"coverage_to_utc\"].date(), REFRESH_MAX_SOURCES + 1))\n"
+        "    source_rows = _all(cursor)\n"
+        "    sources = [row[\"snapshot_sha256\"] for row in source_rows]\n"
+        "    if len(sources) > REFRESH_MAX_SOURCES or sum(row[\"event_bytes\"] for row in source_rows) > REFRESH_MAX_SOURCE_BYTES:\n"
+        "        raise MSEUnavailable(\"HOLIDAY_SOURCE_LIMIT_EXCEEDED: automatic publication refuses truncated evidence\")\n"
+        "    if previous and sorted(previous[\"source_snapshots\"]) == sources and previous[\"valid_until_utc\"] > now + REFRESH_RENEW_BEFORE_SECONDS:\n"
+        "        return response(\"UNCHANGED\", previous)\n"
+        "    document = dict(account_login=identity.account_login, env=identity.env, broker_server=identity.broker_server,\n"
+        "                    base_calendar_sha256=owner[\"calendar_sha256\"], source_snapshots=sources,\n"
+        "                    exceptions=previous[\"exceptions\"] if previous else [],\n"
+        "                    published_at_utc=now, valid_until_utc=now + REFRESH_VALID_SECONDS)\n"
+        "    result = prepare_publication(cursor, document)\n"
+        "    if previous:\n"
+        "        rows = read_published_sessions(cursor, *scope, previous[\"calendar_sha256\"],\n"
+        "                                       previous[\"coverage_from_utc\"], previous[\"coverage_to_utc\"], REFRESH_MAX_SESSIONS + 1)\n"
+        "        if len(rows) != previous[\"expected_rows\"] or len(rows) > REFRESH_MAX_SESSIONS:\n"
+        "            raise MSEUnavailable(\"previous holiday calendar is incomplete or exceeds refresh bound\")\n"
+        "        _preserve_calendar_knowledge(result, rows, previous[\"calendar_sha256\"], now)\n"
+        "    _write_publication(cursor, result)\n"
+        "    cursor.execute(\"UPDATE mse.observe_owner SET holiday_calendar_sha256=%s WHERE env=%s AND broker_server=%s AND account_login=%s AND instance_id=%s AND owner_epoch=%s AND enabled=true RETURNING holiday_calendar_sha256\", (result[\"calendar_sha256\"], *identity.scope, identity.account_login, identity.instance_id, payload[\"owner_epoch\"]))\n"
+        "    if _one(cursor) is None:\n"
+        "        raise MSEConflict(\"MSE owner changed during holiday publication\")\n"
+        "    return response(\"PUBLISHED\", result, refreshed=True)\n"
     ),
     'mse_runtime_store': (
         "\"\"\"Typed MSE OBSERVE storage adapter; caller owns connections and transactions.\n"
@@ -7564,7 +7715,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.27-mse-observability"
+CODE_VERSION = "v1.28-mse-integrated-calendar"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -16911,6 +17062,7 @@ from _opt_bot_api_embedded.mse_holiday_contract import (
 )
 from _opt_bot_api_embedded.mse_holiday_store import (
     collector_status as _mse_holiday_status, ingest_holidays as _mse_holiday_ingest,
+    validate_refresh as _mse_holiday_validate_refresh, refresh_calendar as _mse_holiday_refresh,
 )
 from _opt_bot_api_embedded.mse_telemetry_contract import validate_telemetry as _mse_validate_telemetry
 from _opt_bot_api_embedded.mse_telemetry_store import ingest_telemetry as _mse_ingest_telemetry
@@ -16979,7 +17131,7 @@ def _mse_db_operation(payload, bootstrap):
         with connection.cursor(cursor_factory=DictCursor) as cursor:
             cursor.execute("SET LOCAL statement_timeout = '1000ms'")
             cursor.execute("SET LOCAL lock_timeout = '250ms'")
-            operation = {True: _mse_read_bootstrap, False: _mse_ingest_packet,
+            operation = _mse_holiday_refresh if bootstrap == "holiday_refresh" else {True: _mse_read_bootstrap, False: _mse_ingest_packet,
                          "holiday_status": _mse_holiday_status, "holiday_ingest": _mse_holiday_ingest,
                          "telemetry": _mse_ingest_telemetry}[bootstrap]
             result = operation(cursor, payload)
@@ -17033,7 +17185,7 @@ async def _mse_request(request, bootstrap):
     except (ValueError, UnicodeDecodeError, RecursionError):
         return JSONResponse(status_code=400, content={"ok": False, "error": "MSE JSON object required"})
     try:
-        validator = {True: _mse_validate_bootstrap, False: _mse_validate_identity,
+        validator = _mse_holiday_validate_refresh if bootstrap == "holiday_refresh" else {True: _mse_validate_bootstrap, False: _mse_validate_identity,
                      "holiday_status": _mse_holiday_validate_status, "holiday_ingest": _mse_holiday_validate_ingest,
                      "telemetry": _mse_validate_telemetry}[bootstrap]
         validator(payload)
@@ -17060,6 +17212,11 @@ async def mse_holiday_status(request: Request):
 @app.post("/mse/holidays/ingest")
 async def mse_holiday_ingest(request: Request):
     return await _mse_request(request, "holiday_ingest")
+
+
+@app.post("/mse/holidays/refresh")
+async def mse_holiday_refresh(request: Request):
+    return await _mse_request(request, "holiday_refresh")
 
 
 @app.post("/mse/telemetry")
