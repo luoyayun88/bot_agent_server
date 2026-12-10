@@ -1,5 +1,5 @@
 from email.policy import default
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, HTTPException
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from openai import OpenAI, BadRequestError
@@ -8380,7 +8380,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.30-mse-broker-sessions"
+CODE_VERSION = "v1.31-mse-broker-sessions"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -8739,7 +8739,8 @@ CONFIG_UI_DB_POOL_LIMITS = None
 
 
 class ConfigUiPooledConnection:
-    def __init__(self, pool, conn):
+    def __init__(self, pool, conn, slots=None):
+        self._slots = slots
         self._pool = pool
         self._conn = conn
         self._closed = False
@@ -8770,6 +8771,8 @@ class ConfigUiPooledConnection:
                 self._pool.putconn(self._conn, close=close_conn)
             finally:
                 self._closed = True
+                if self._slots is not None:
+                    self._slots.release()
 
 
 def reset_config_ui_connection(conn):
@@ -8921,6 +8924,14 @@ def config_ui_pool_limits():
     return minconn, maxconn
 
 
+def config_ui_pool_wait_seconds():
+    try:
+        wait_ms = int(os.getenv("CONFIG_UI_DB_POOL_WAIT_MS", "500") or "500")
+    except (TypeError, ValueError):
+        wait_ms = 500
+    return max(0, min(wait_ms, 1000)) / 1000.0
+
+
 def config_ui_conn():
     db_url, _ = resolve_db_url()
     if psycopg2_pool is None:
@@ -8944,13 +8955,26 @@ def config_ui_conn():
             CONFIG_UI_DB_POOL_DSN = db_url
             CONFIG_UI_DB_POOL_LIMITS = limits
         pool = CONFIG_UI_DB_POOL
-    conn = pool.getconn()
+        slots = getattr(pool, "_config_ui_slots", None)
+        if slots is None:
+            slots = threading.BoundedSemaphore(limits[1])
+            pool._config_ui_slots = slots
+    # All callers execute DB work in workers; waiting here keeps the ASGI loop free.
+    # A lease stays attached to this pool generation until the connection returns.
+    if not slots.acquire(timeout=config_ui_pool_wait_seconds()):
+        raise HTTPException(status_code=503, detail="database pool busy; retry later",
+                            headers={"Retry-After": "1"})
     try:
-        reset_config_ui_connection(conn)
-    except Exception:
-        pool.putconn(conn, close=True)
+        conn = pool.getconn()
+        try:
+            reset_config_ui_connection(conn)
+        except BaseException:
+            pool.putconn(conn, close=True)
+            raise
+        return ConfigUiPooledConnection(pool, conn, slots)
+    except BaseException:
+        slots.release()
         raise
-    return ConfigUiPooledConnection(pool, conn)
 
 
 @app.on_event("shutdown")
@@ -9827,7 +9851,33 @@ CAC_DECISION_SCHEMA_READY = False
 CAC_KZ_PERSIST_SCHEMA_READY = False
 
 
+def rm_state_schema_ready(cur):
+    # Catalog reads avoid table/index locks on ordinary runtime requests.
+    cur.execute(
+        """
+        SELECT count(*) = 4
+          FROM pg_catalog.pg_class AS relation
+          JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname = 'bot_param'
+           AND ((relation.relname IN ('rm_state', 'rm_state_ack') AND relation.relkind = 'r')
+             OR (relation.relname IN ('ix_rm_state_active', 'ix_rm_state_ack_account')
+                 AND relation.relkind = 'i'
+                 AND EXISTS (SELECT 1 FROM pg_catalog.pg_index AS index_state
+                              WHERE index_state.indexrelid = relation.oid
+                                AND index_state.indisvalid AND index_state.indisready)))
+        """
+    )
+    return bool(cur.fetchone()[0])
+
+
 def ensure_rm_state_schema(cur):
+    if rm_state_schema_ready(cur):
+        return
+    # Serialize only initialization/repair across workers until commit or rollback.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                ("finexpert:bot_param:rm_state_schema:v1",))
+    if rm_state_schema_ready(cur):
+        return
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS bot_param.rm_state (
@@ -17827,6 +17877,10 @@ def _mse_db_operation(payload, bootstrap):
             connection.rollback()
         return JSONResponse(status_code=exc.status_code,
                             content={"ok": False, "error": str(exc), "version": CODE_VERSION})
+    except HTTPException:
+        if connection is not None:
+            connection.rollback()
+        raise
     except Exception:
         if connection is not None:
             connection.rollback()
