@@ -1,5 +1,6 @@
 from email.policy import default
 from fastapi import FastAPI, Query, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from openai import OpenAI, BadRequestError
 import os, json, traceback, re, threading, asyncio, time, tempfile, base64, hashlib, hmac, secrets, html as html_lib
@@ -6413,11 +6414,70 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "from datetime import date, datetime, timezone\n"
         "import re\n"
         "\n"
-        "from _opt_bot_api_embedded.mse_runtime_contract import MSEError, MSEDenied, canonical_json, integer, text\n"
+        "from _opt_bot_api_embedded.mse_runtime_contract import MSEError, MSEDenied, canonical_json, integer, sha256, text\n"
         "\n"
         "MAX_EVENTS = 512\n"
         "MAX_PACKET_BYTES = 262144\n"
         "IDENTITY = {\"schema_version\", \"env\", \"account_login\", \"broker_server\", \"collector_id\", \"instance_id\"}\n"
+        "BROKER_SCHEDULE_SOURCE = \"MT5_SYMBOL_INFO_SESSION_TRADE\"\n"
+        "\n"
+        "\n"
+        "def validate_broker_schedule(payload):\n"
+        "    \"\"\"Validate raw broker sessions; no tick or empty-query inference of OPEN.\n"
+        "\n"
+        "    MQL5 returns broker-wall seconds, including an end beyond 24:00 for an\n"
+        "    overnight session. Do not modulo those values or invent midnight endings.\n"
+        "    A failed/incomplete enumeration is retained as unavailable evidence.\n"
+        "    \"\"\"\n"
+        "    fields = {\"schema_version\", \"source\", \"captured_at_utc\", \"captured_server_time\", \"clock_sha256\", \"symbols\"}\n"
+        "    if not isinstance(payload, dict) or set(payload) != fields:\n"
+        "        raise MSEError(\"invalid broker schedule fields\")\n"
+        "    if type(payload[\"schema_version\"]) is not int or payload[\"schema_version\"] != 1 or payload[\"source\"] != BROKER_SCHEDULE_SOURCE:\n"
+        "        raise MSEError(\"unsupported broker schedule source\")\n"
+        "    integer(payload[\"captured_at_utc\"], \"broker captured_at_utc\", 1)\n"
+        "    integer(payload[\"captured_server_time\"], \"broker captured_server_time\", 1)\n"
+        "    sha256(payload[\"clock_sha256\"], \"broker schedule clock_sha256\")\n"
+        "    symbols = payload[\"symbols\"]\n"
+        "    if not isinstance(symbols, list) or not 1 <= len(symbols) <= 40:\n"
+        "        raise MSEError(\"broker schedule must contain 1..40 symbols\")\n"
+        "    seen = set()\n"
+        "    for symbol in symbols:\n"
+        "        if not isinstance(symbol, dict) or set(symbol) != {\"symbol\", \"trade_mode\", \"days\"}:\n"
+        "            raise MSEError(\"invalid broker schedule symbol fields\")\n"
+        "        text(symbol[\"symbol\"], \"broker schedule symbol\", 32)\n"
+        "        # -1 is an explicitly failed property read, never a trading mode.\n"
+        "        integer(symbol[\"trade_mode\"], \"broker trade_mode\", -1, 4)\n"
+        "        if symbol[\"symbol\"] in seen:\n"
+        "            raise MSEError(\"duplicate broker schedule symbol\")\n"
+        "        seen.add(symbol[\"symbol\"])\n"
+        "        days = symbol[\"days\"]\n"
+        "        if not isinstance(days, list) or len(days) != 7:\n"
+        "            raise MSEError(\"broker schedule requires all seven weekdays\")\n"
+        "        weekdays = set()\n"
+        "        for day in days:\n"
+        "            if not isinstance(day, dict) or set(day) != {\"day_of_week\", \"query_complete\", \"sessions\"}:\n"
+        "                raise MSEError(\"invalid broker schedule weekday fields\")\n"
+        "            number = integer(day[\"day_of_week\"], \"broker day_of_week\", 0, 6)\n"
+        "            if number in weekdays:\n"
+        "                raise MSEError(\"duplicate broker schedule weekday\")\n"
+        "            weekdays.add(number)\n"
+        "            if type(day[\"query_complete\"]) is not bool:\n"
+        "                raise MSEError(\"broker query_complete must be boolean\")\n"
+        "            sessions = day[\"sessions\"]\n"
+        "            if not isinstance(sessions, list) or len(sessions) > 16 or (not day[\"query_complete\"] and sessions):\n"
+        "                raise MSEError(\"broker session enumeration is partial or exceeds its bound\")\n"
+        "            end = 0\n"
+        "            for item in sessions:\n"
+        "                if not isinstance(item, dict) or set(item) != {\"from_seconds\", \"to_seconds\"}:\n"
+        "                    raise MSEError(\"invalid raw broker interval fields\")\n"
+        "                start = integer(item[\"from_seconds\"], \"broker from_seconds\", 0, 86399)\n"
+        "                finish = integer(item[\"to_seconds\"], \"broker to_seconds\", start + 1, min(start + 86400, 172800))\n"
+        "                if start < end:\n"
+        "                    raise MSEError(\"broker intervals overlap or are unordered\")\n"
+        "                end = finish\n"
+        "    if len(canonical_json(payload).encode(\"utf-8\")) > MAX_PACKET_BYTES:\n"
+        "        raise MSEError(\"broker schedule packet exceeds 256 KiB\")\n"
+        "    return payload\n"
         "\n"
         "\n"
         "def iso_date(value, name):\n"
@@ -6515,11 +6575,14 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "\n"
         "from datetime import datetime, timezone\n"
         "\n"
-        "from _opt_bot_api_embedded.mse_runtime_contract import MSEError, digest, integer, text\n"
-        "from _opt_bot_api_embedded.mse_holiday_contract import iso_date\n"
+        "from _opt_bot_api_embedded.mse_runtime_contract import MSEError, MSEUnavailable, digest, integer, text\n"
+        "from _opt_bot_api_embedded.mse_holiday_contract import iso_date, validate_broker_schedule\n"
         "\n"
         "MAPPING_VERSION = \"mse_holiday_mapping_32_v1_20261208\"\n"
         "MARKET_STATUSES = frozenset({\"OPEN\", \"CLOSED\", \"EARLY_CLOSE\", \"LATE_OPEN\", \"ADJUSTED\", \"UNKNOWN\"})\n"
+        "BROKER_SCHEDULE_MAX_AGE = 300\n"
+        "BROKER_SCHEDULE_TTL = 1800\n"
+        "BROKER_SCHEDULE_REF = \"mt5://SymbolInfoSessionTrade/\"\n"
         "CURRENCY_COUNTRIES = {\"USD\": \"US\", \"EUR\": \"EU\", \"GBP\": \"GB\", \"JPY\": \"JP\", \"AUD\": \"AU\", \"NZD\": \"NZ\", \"CNH\": \"CN\", \"HKD\": \"HK\", \"CHF\": \"CH\", \"SEK\": \"SE\", \"CAD\": \"CA\"}\n"
         "INDEX_COUNTRIES = {\"US30\": \"US\", \"US500\": \"US\", \"USTEC\": \"US\", \"US2000\": \"US\", \"DE40\": \"DE\", \"F40\": \"FR\", \"STOXX50\": \"EU\", \"IT40\": \"IT\", \"ES35\": \"ES\", \"UK100\": \"GB\", \"JP225\": \"JP\", \"HK50\": \"HK\", \"CHINA50\": \"CN\", \"AUS200\": \"AU\"}\n"
         "FX_SYMBOLS = (\"USDJPY\", \"EURJPY\", \"GBPJPY\", \"AUDJPY\", \"AUDUSD\", \"NZDUSD\", \"USDCNH\", \"EURUSD\", \"EURHKD\", \"EURAUD\", \"GBPUSD\", \"EURGBP\", \"USDCHF\", \"USDSEK\", \"USDCAD\")\n"
@@ -6546,6 +6609,117 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "    return {\"version\": MAPPING_VERSION, \"symbols\": {key: list(value) for key, value in sorted(SYMBOL_COUNTRIES.items())},\n"
         "            \"basis\": \"Currency countries plus dated session liquidity centre; EUR uses the EU calendar. Bank holidays never assert broker closure.\",\n"
         "            \"date_basis\": \"MT5_SERVER_DATE labels as delivered, not UTC dates or inferred country-local instants\"}\n"
+        "\n"
+        "\n"
+        "def broker_schedule_evidence(snapshot, clock_segments, *, clock_sha256, received_at_utc):\n"
+        "    \"\"\"Bind raw current-day broker evidence to the registered historical clock.\"\"\"\n"
+        "    validate_broker_schedule(snapshot)\n"
+        "    now = integer(received_at_utc, \"broker received_at_utc\", 1)\n"
+        "    captured = snapshot[\"captured_at_utc\"]\n"
+        "    if snapshot[\"clock_sha256\"] != clock_sha256:\n"
+        "        raise MSEError(\"broker schedule uses an unregistered clock\")\n"
+        "    if not 0 <= now - captured <= BROKER_SCHEDULE_MAX_AGE:\n"
+        "        raise MSEUnavailable(\"BROKER_SCHEDULE_STALE: capture must be within 300 seconds of receipt\")\n"
+        "    if any(row[\"symbol\"] not in SYMBOL_COUNTRIES for row in snapshot[\"symbols\"]):\n"
+        "        raise MSEError(\"broker schedule symbol has no MSE mapping\")\n"
+        "    matches = [row for row in clock_segments if row[\"from_utc\"] <= captured < row[\"until_utc\"]]\n"
+        "    if len(matches) != 1:\n"
+        "        raise MSEUnavailable(\"broker capture clock is unavailable or ambiguous\")\n"
+        "    server_time = captured + matches[0][\"offset_seconds\"]\n"
+        "    if abs(server_time - snapshot[\"captured_server_time\"]) > 5:\n"
+        "        raise MSEUnavailable(\"broker capture time disagrees with the registered clock\")\n"
+        "    midnight = server_time - server_time % 86400\n"
+        "    ends = [midnight + 86400 - row[\"offset_seconds\"] for row in clock_segments\n"
+        "            if row[\"from_utc\"] <= midnight + 86400 - row[\"offset_seconds\"] < row[\"until_utc\"]]\n"
+        "    if len(ends) != 1 or ends[0] <= now:\n"
+        "        raise MSEUnavailable(\"broker day-end clock is unavailable or ambiguous\")\n"
+        "    return dict(snapshot=snapshot, snapshot_sha256=digest(snapshot), received_at_utc=now,\n"
+        "                server_midnight=midnight, valid_until_utc=min(captured + BROKER_SCHEDULE_TTL, ends[0]),\n"
+        "                clock_segments=clock_segments)\n"
+        "\n"
+        "\n"
+        "def apply_broker_schedule(sessions, exceptions, evidence, *, published_at_utc):\n"
+        "    \"\"\"Add only proven full nominal sessions; never infer dated holiday hours.\n"
+        "\n"
+        "    Weekly broker specifications are evidence for this broker date only. Known\n"
+        "    holidays, explicit overrides, gaps, partial/failed schedules and restricted\n"
+        "    trade modes cannot be promoted. A fresh negative/unavailable observation\n"
+        "    revokes automatic OPEN immediately. A missing request cannot extend its\n"
+        "    earlier proof lifetime.\n"
+        "    \"\"\"\n"
+        "    snapshot = evidence[\"snapshot\"]\n"
+        "    symbols = {row[\"symbol\"]: row for row in snapshot[\"symbols\"]}\n"
+        "    previous = {(row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"]): row for row in exceptions if row[\"source_kind\"] == \"BROKER\"}\n"
+        "    explicit = {(row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"]) for row in exceptions\n"
+        "                if not (row[\"source_kind\"] == \"BROKER\" and row[\"source_ref\"].startswith(BROKER_SCHEDULE_REF))}\n"
+        "    midnight = evidence[\"server_midnight\"]\n"
+        "    weekday = (datetime.fromtimestamp(midnight, timezone.utc).weekday() + 1) % 7\n"
+        "    generated, replaced, verified, revoked = [], set(), [], []\n"
+        "\n"
+        "    def revoke(row, key):\n"
+        "        # Remove only our automatic exception. UNKNOWN is loss of evidence,\n"
+        "        # never a fabricated broker closure or a guessed shortened session.\n"
+        "        replaced.add(key)\n"
+        "        revoked.append(list(key))\n"
+        "        row.update(market_status=\"UNKNOWN\", calendar_status=\"proposed\", calendar_available_at=published_at_utc)\n"
+        "        reasons = [reason for reason in row[\"holiday_reasons\"].split(\";\") if reason and reason != \"BROKER_OPEN\"]\n"
+        "        row[\"holiday_reasons\"] = \";\".join(reasons + [\"BROKER_UNKNOWN\"])\n"
+        "\n"
+        "    for row in sessions:\n"
+        "        key = (row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"])\n"
+        "        if row[\"end_utc\"] <= published_at_utc:\n"
+        "            continue  # No retrospective OPEN from a newly observed schedule.\n"
+        "        old_auto = key in previous and previous[key][\"source_ref\"].startswith(BROKER_SCHEDULE_REF)\n"
+        "        segments = [part for part in evidence[\"clock_segments\"]\n"
+        "                    if part[\"from_utc\"] <= row[\"nominal_start_utc\"] and row[\"nominal_end_utc\"] <= part[\"until_utc\"]]\n"
+        "        if len(segments) != 1:\n"
+        "            if old_auto:\n"
+        "                revoke(row, key)\n"
+        "            continue  # A DST transition inside a leg needs a richer contract.\n"
+        "        offset = segments[0][\"offset_seconds\"]\n"
+        "        start, end = row[\"nominal_start_utc\"] + offset, row[\"nominal_end_utc\"] + offset\n"
+        "        if not midnight <= start < midnight + 86400:\n"
+        "            if old_auto:\n"
+        "                revoke(row, key)\n"
+        "            continue\n"
+        "        candidate = (row[\"market_status\"] == \"UNKNOWN\" or old_auto) and key not in explicit\n"
+        "        candidate = candidate and all(row[name] is False for name in (\"bank_holiday\", \"lead_market_holiday\", \"thin\"))\n"
+        "        candidate = candidate and row[\"start_utc\"] == row[\"nominal_start_utc\"] and row[\"end_utc\"] == row[\"nominal_end_utc\"]\n"
+        "        source = symbols.get(row[\"symbol\"])\n"
+        "        intervals = []\n"
+        "        if candidate and source and source[\"trade_mode\"] == 4:\n"
+        "            days = {day[\"day_of_week\"]: day for day in source[\"days\"]}\n"
+        "            # Carry-over sessions belong to the previous weekday. Keep their\n"
+        "            # raw end >24:00, rather than manufacturing a midnight interval.\n"
+        "            current, prior = days[weekday], days[(weekday - 1) % 7]\n"
+        "            if current[\"query_complete\"] and prior[\"query_complete\"]:\n"
+        "                for day, anchor in ((prior, midnight - 86400), (current, midnight)):\n"
+        "                    intervals.extend((anchor + part[\"from_seconds\"], anchor + part[\"to_seconds\"]) for part in day[\"sessions\"])\n"
+        "        covered = start\n"
+        "        for lower, upper in sorted(intervals):\n"
+        "            if lower > covered:\n"
+        "                break\n"
+        "            if upper > covered:\n"
+        "                covered = upper\n"
+        "        proven = candidate and covered >= end\n"
+        "        if old_auto and not proven:\n"
+        "            revoke(row, key)\n"
+        "        if not proven:\n"
+        "            continue\n"
+        "        replaced.add(key)\n"
+        "        generated.append(dict(symbol=row[\"symbol\"], session_date=row[\"session_date\"], leg_id=row[\"leg_id\"],\n"
+        "                              market_status=\"OPEN\", start_utc=row[\"start_utc\"], end_utc=row[\"end_utc\"],\n"
+        "                              source_kind=\"BROKER\", source_ref=BROKER_SCHEDULE_REF + evidence[\"snapshot_sha256\"],\n"
+        "                              published_at_utc=published_at_utc, confirmed=True))\n"
+        "        row.update(market_status=\"OPEN\", calendar_status=\"open\", calendar_available_at=published_at_utc)\n"
+        "        reasons = [reason for reason in row[\"holiday_reasons\"].split(\";\") if reason and reason != \"BROKER_OPEN\"]\n"
+        "        row[\"holiday_reasons\"] = \";\".join(reasons + [\"BROKER_OPEN\"])\n"
+        "        verified.append(list(key))\n"
+        "    combined = [row for row in exceptions if (row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"]) not in replaced or row[\"source_kind\"] != \"BROKER\"] + generated\n"
+        "    proof = {key: value for key, value in evidence.items() if key != \"clock_segments\"}\n"
+        "    proof.update(verified_session_keys=verified, revoked_session_keys=revoked, derived_open_sessions=len(generated),\n"
+        "                 source_semantics=\"Current broker-date weekly trading specification; no historical or holiday override\")\n"
+        "    return combined, proof\n"
         "\n"
         "\n"
         "def _country_day(snapshots, country, day, as_of):\n"
@@ -6668,8 +6842,8 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "\n"
         "from datetime import datetime, timezone\n"
         "from _opt_bot_api_embedded.mse_runtime_contract import MSEError, MSEDenied, MSEConflict, MSEUnavailable, canonical_json, digest, integer, sha256, text, validate_identity, IDENTITY_FIELDS, CORE_CONFIG_ID\n"
-        "from _opt_bot_api_embedded.mse_holiday_contract import validate_status, validate_holidays, MAX_EVENTS, MAX_PACKET_BYTES\n"
-        "from _opt_bot_api_embedded.mse_holiday_calendar import project_calendar, mapping_document, MAPPING_VERSION\n"
+        "from _opt_bot_api_embedded.mse_holiday_contract import validate_status, validate_holidays, validate_broker_schedule, MAX_EVENTS, MAX_PACKET_BYTES\n"
+        "from _opt_bot_api_embedded.mse_holiday_calendar import project_calendar, mapping_document, MAPPING_VERSION, broker_schedule_evidence, apply_broker_schedule\n"
         "\n"
         "MIGRATION_VERSION = \"003_mse_holidays\"\n"
         "MIGRATION_CONTRACT = \"mse_holidays_v1_20261208\"\n"
@@ -6776,7 +6950,7 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "    return result\n"
         "\n"
         "\n"
-        "def prepare_publication(cursor, document):\n"
+        "def prepare_publication(cursor, document, *, broker_evidence=None):\n"
         "    \"\"\"Read evidence and produce reviewable content; no writes or activation.\"\"\"\n"
         "    required = {\"account_login\", \"env\", \"broker_server\", \"base_calendar_sha256\", \"source_snapshots\", \"exceptions\", \"published_at_utc\", \"valid_until_utc\"}\n"
         "    if not isinstance(document, dict) or set(document) != required:\n"
@@ -6822,8 +6996,11 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "            if row[\"received_at_utc\"] > published:\n"
         "                raise MSEError(\"publication cannot use future source receipts\")\n"
         "    sessions, used = project_calendar(base_sessions, snapshots, document[\"exceptions\"], published_at_utc=published)\n"
+        "    exceptions, broker_proof = document[\"exceptions\"], None\n"
+        "    if broker_evidence is not None:\n"
+        "        exceptions, broker_proof = apply_broker_schedule(sessions, exceptions, broker_evidence, published_at_utc=published)\n"
         "    known = sum(row[\"bank_holiday\"] is not None and row[\"lead_market_holiday\"] is not None for row in sessions)\n"
-        "    result = {**document, \"source_snapshots\": sorted(sources), \"sessions\": sessions, \"expected_rows\": len(sessions),\n"
+        "    result = {**document, \"exceptions\": exceptions, \"source_snapshots\": sorted(sources), \"sessions\": sessions, \"expected_rows\": len(sessions),\n"
         "              \"coverage_from_utc\": int(base[\"coverage_from_utc\"].timestamp()), \"coverage_to_utc\": int(base[\"coverage_to_utc\"].timestamp()),\n"
         "              \"calendar_source\": \"MT5_HOLIDAYS+BROKER_EXCEPTIONS\", \"calendar_status\": \"COMPLETE\" if known == len(sessions) else \"PARTIAL\" if known else \"UNKNOWN\",\n"
         "              \"mapping\": mapping_document(), \"used_snapshots\": used,\n"
@@ -6833,7 +7010,9 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "                             \"source_count\": len(snapshots), \"source_complete_count\": sum(row[\"status\"] == \"COMPLETE\" for row in snapshots),\n"
         "                             \"source_received_min\": min((row[\"received_at_utc\"] for row in snapshots), default=None),\n"
         "                             \"source_received_max\": max((row[\"received_at_utc\"] for row in snapshots), default=None),\n"
-        "                             \"exception_count\": len(document[\"exceptions\"])}}\n"
+        "                             \"exception_count\": len(exceptions)}}\n"
+        "    if broker_proof is not None:\n"
+        "        result[\"provenance\"][\"broker_schedule\"] = broker_proof\n"
         "    result[\"calendar_sha256\"] = digest(result)\n"
         "    return result\n"
         "\n"
@@ -6873,8 +7052,13 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "def validate_refresh(payload):\n"
         "    \"\"\"Only the exact registered RM may refresh its embedded collector data.\"\"\"\n"
         "    identity = validate_identity(payload)\n"
-        "    if set(payload) != IDENTITY_FIELDS | {\"owner_epoch\", \"collector_id\", \"collector_instance_id\"}:\n"
+        "    required = IDENTITY_FIELDS | {\"owner_epoch\", \"collector_id\", \"collector_instance_id\"}\n"
+        "    if set(payload) not in (required, required | {\"broker_schedule\"}):\n"
         "        raise MSEError(\"unexpected holiday refresh fields\")\n"
+        "    if \"broker_schedule\" in payload:\n"
+        "        validate_broker_schedule(payload[\"broker_schedule\"])\n"
+        "    if len(canonical_json(payload).encode(\"utf-8\")) > MAX_PACKET_BYTES:\n"
+        "        raise MSEError(\"holiday refresh packet exceeds 256 KiB\")\n"
         "    integer(payload[\"owner_epoch\"], \"owner_epoch\", 1)\n"
         "    if (identity.instance_id != EMBEDDED_RM_INSTANCE or\n"
         "            payload[\"collector_id\"] != EMBEDDED_COLLECTOR_ID or\n"
@@ -6883,15 +7067,76 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "    return identity\n"
         "\n"
         "\n"
+        "def _restrict_active_calendar(prior, proposed):\n"
+        "    \"\"\"Combine new restrictions without clearing any existing active hold.\n"
+        "\n"
+        "    This is a publication of newly known facts, never a rewrite of the old\n"
+        "    edition. Mixed updates may tighten one fact and relax another; keep the\n"
+        "    restrictive fact on each axis instead of accepting or freezing the row\n"
+        "    wholesale. Only the separately verified UNKNOWN-to-OPEN path may relax.\n"
+        "    \"\"\"\n"
+        "    row = dict(prior)\n"
+        "    for name in (\"bank_holiday\", \"lead_market_holiday\", \"thin\"):\n"
+        "        # Keep a confirmed positive holiday through loss of coverage, and\n"
+        "        # revoke a clean assertion when its coverage becomes unavailable.\n"
+        "        row[name] = True if prior[name] is True or proposed[name] is True else None if prior[name] is None or proposed[name] is None else False\n"
+        "    old_market, new_market = prior[\"market_status\"], proposed[\"market_status\"]\n"
+        "    if \"CLOSED\" in (old_market, new_market):\n"
+        "        row[\"market_status\"] = \"CLOSED\"\n"
+        "    elif (\"UNKNOWN\" in (old_market, new_market)\n"
+        "          or any(prior[name] != proposed[name] for name in (\"nominal_start_utc\", \"nominal_end_utc\"))):\n"
+        "        row[\"market_status\"] = \"UNKNOWN\"\n"
+        "    else:\n"
+        "        start, end = max(prior[\"start_utc\"], proposed[\"start_utc\"]), min(prior[\"end_utc\"], proposed[\"end_utc\"])\n"
+        "        if end - start < 300:\n"
+        "            # Disjoint/reversed effective hours do not prove a full closure.\n"
+        "            row[\"market_status\"] = \"UNKNOWN\"\n"
+        "        else:\n"
+        "            row.update(start_utc=start, end_utc=end, prior_utc=start-5400)\n"
+        "            row[\"market_status\"] = (\"ADJUSTED\" if start > row[\"nominal_start_utc\"] and end < row[\"nominal_end_utc\"]\n"
+        "                                    else \"LATE_OPEN\" if start > row[\"nominal_start_utc\"]\n"
+        "                                    else \"EARLY_CLOSE\" if end < row[\"nominal_end_utc\"] else \"OPEN\")\n"
+        "    row[\"baseline_eligible\"] = (prior[\"baseline_eligible\"] and proposed[\"baseline_eligible\"]\n"
+        "                                and row[\"market_status\"] in {\"OPEN\", \"UNKNOWN\"}\n"
+        "                                and row[\"bank_holiday\"] is not True and row[\"lead_market_holiday\"] is not True)\n"
+        "    row[\"calendar_status\"] = \"closed\" if row[\"market_status\"] == \"CLOSED\" else \"proposed\" if row[\"market_status\"] == \"UNKNOWN\" else \"open\"\n"
+        "    semantic_fields = (\"start_utc\", \"end_utc\", \"prior_utc\", \"market_status\", \"bank_holiday\", \"lead_market_holiday\", \"thin\", \"baseline_eligible\")\n"
+        "    if any(row[name] != prior[name] for name in semantic_fields):\n"
+        "        reasons = set(prior[\"holiday_reasons\"].split(\";\")) | set(proposed[\"holiday_reasons\"].split(\";\"))\n"
+        "        reasons = {reason for reason in reasons if reason and not reason.startswith(\"BROKER_\")}\n"
+        "        reasons.add(\"BROKER_\" + row[\"market_status\"])\n"
+        "        row[\"holiday_reasons\"] = \";\".join(sorted(reasons))\n"
+        "        return row\n"
+        "    return None\n"
+        "\n"
+        "\n"
         "def _preserve_calendar_knowledge(result, previous_rows, previous_sha, now):\n"
-        "    \"\"\"Retain real knowledge times and the previous edition's active freezes.\"\"\"\n"
+        "    \"\"\"Freeze active relaxations, but publish newly known restrictions now.\"\"\"\n"
         "    old = {(row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"]): row for row in previous_rows}\n"
-        "    unchanged = frozen = 0\n"
+        "    unchanged = frozen = repaired = restricted = 0\n"
+        "    verified = {tuple(key) for key in result.get(\"provenance\", {}).get(\"broker_schedule\", {}).get(\"verified_session_keys\", [])}\n"
+        "    boundary_fields = (\"symbol\", \"session_date\", \"leg_id\", \"start_utc\", \"end_utc\", \"prior_utc\", \"nominal_start_utc\", \"nominal_end_utc\")\n"
         "    for row in result[\"sessions\"]:\n"
         "        prior = old.get((row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"]))\n"
         "        if prior is None:\n"
         "            continue\n"
         "        if prior[\"prior_utc\"] <= now < prior[\"end_utc\"]:\n"
+        "            # Previously unknown hours can become known only from a verified\n"
+        "            # current broker specification, at the NEW knowledge time. Old\n"
+        "            # versions/evaluations stay immutable; the RM rebuilds this leg.\n"
+        "            if ((row[\"symbol\"], row[\"session_date\"], row[\"leg_id\"]) in verified\n"
+        "                    and prior[\"market_status\"] == \"UNKNOWN\" and row[\"market_status\"] == \"OPEN\"\n"
+        "                    and all(row[name] == prior[name] for name in boundary_fields)\n"
+        "                    and all(prior[name] in (None, False) and row[name] is False for name in (\"bank_holiday\", \"lead_market_holiday\", \"thin\"))):\n"
+        "                row[\"calendar_available_at\"] = now\n"
+        "                repaired += 1\n"
+        "                continue\n"
+        "            restriction = _restrict_active_calendar(prior, row)\n"
+        "            if restriction is not None:\n"
+        "                row.update(restriction)\n"
+        "                row[\"calendar_available_at\"] = now\n"
+        "                restricted += 1\n"
+        "                continue\n"
         "            row.update({name: prior[name] for name in SESSION_FIELDS})\n"
         "            row[\"calendar_status\"] = prior[\"calendar_status\"]\n"
         "            frozen += 1\n"
@@ -6902,10 +7147,41 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "    result[\"calendar_status\"] = \"COMPLETE\" if known == len(result[\"sessions\"]) else \"PARTIAL\" if known else \"UNKNOWN\"\n"
         "    result[\"provenance\"].update(refresh_previous_sha256=previous_sha,\n"
         "                                unchanged_knowledge_rows=unchanged, frozen_session_rows=frozen,\n"
+        "                                restricted_active_session_rows=restricted,\n"
         "                                refresh_policy=\"embedded_rm_v1\")\n"
+        "    if verified:\n"
+        "        result[\"provenance\"][\"repaired_unknown_broker_sessions\"] = repaired\n"
         "    result.pop(\"calendar_sha256\", None)\n"
         "    result[\"calendar_sha256\"] = digest(result)\n"
         "    return result\n"
+        "\n"
+        "\n"
+        "def _read_broker_schedule_evidence(cursor, payload, identity, owner, now):\n"
+        "    \"\"\"Read the exact live RM and registered clock; never enroll a producer.\"\"\"\n"
+        "    snapshot = payload[\"broker_schedule\"]\n"
+        "    cursor.execute(\"SELECT runtime_json->'mse'->>'run_id' AS run_id,last_seen_at FROM bot_param.bot_runtime_status \"\n"
+        "                   \"WHERE account_login=%s AND env=%s AND instance_id=%s AND bot_kind='rm_controller' \"\n"
+        "                   \"AND bot_id='rm_controller' AND source_id='rm' AND status='running'\",\n"
+        "                   (identity.account_login, identity.env, identity.instance_id))\n"
+        "    runtime = _one(cursor)\n"
+        "    if (runtime is None or runtime[\"run_id\"] != payload[\"run_id\"]\n"
+        "            or not 0 <= now - int(runtime[\"last_seen_at\"].timestamp()) < 120):\n"
+        "        raise MSEDenied(\"broker schedule requires the current live RM run\")\n"
+        "    scope = (identity.account_login, identity.env, owner[\"clock_sha256\"])\n"
+        "    cursor.execute(\"SELECT broker_server FROM mse.clock_map_version WHERE account_login=%s AND env=%s AND clock_sha256=%s\", scope)\n"
+        "    clock = _one(cursor)\n"
+        "    if clock is None or clock[\"broker_server\"] != identity.broker_server:\n"
+        "        raise MSEUnavailable(\"registered broker schedule clock belongs to another server\")\n"
+        "    cursor.execute(\"SELECT valid_from_utc,valid_to_utc,broker_offset_seconds AS offset_seconds FROM mse.clock_segment \"\n"
+        "                   \"WHERE account_login=%s AND env=%s AND clock_sha256=%s \"\n"
+        "                   \"AND valid_to_utc>to_timestamp(%s) AND valid_from_utc<to_timestamp(%s) ORDER BY valid_from_utc LIMIT 17\",\n"
+        "                   (*scope, now - 2 * 86400, now + 2 * 86400))\n"
+        "    raw = _all(cursor)\n"
+        "    if not raw or len(raw) > 16:\n"
+        "        raise MSEUnavailable(\"registered broker schedule clock is absent or exceeds bound\")\n"
+        "    segments = [dict(from_utc=int(row[\"valid_from_utc\"].timestamp()), until_utc=int(row[\"valid_to_utc\"].timestamp()),\n"
+        "                     offset_seconds=row[\"offset_seconds\"]) for row in raw]\n"
+        "    return broker_schedule_evidence(snapshot, segments, clock_sha256=owner[\"clock_sha256\"], received_at_utc=now)\n"
         "\n"
         "\n"
         "def refresh_calendar(cursor, payload):\n"
@@ -6936,6 +7212,10 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "    previous = published_version(cursor, *scope, owner[\"holiday_calendar_sha256\"], identity.broker_server) if owner.get(\"holiday_calendar_sha256\") else None\n"
         "    if previous and previous[\"base_calendar_sha256\"] != owner[\"calendar_sha256\"]:\n"
         "        raise MSEConflict(\"published holiday calendar belongs to another base family\")\n"
+        "    broker_evidence = _read_broker_schedule_evidence(cursor, payload, identity, owner, now) if \"broker_schedule\" in payload else None\n"
+        "    previous_proof = previous.get(\"provenance\", {}).get(\"broker_schedule\") if previous else None\n"
+        "    if broker_evidence is None and previous_proof and previous_proof[\"valid_until_utc\"] <= now:\n"
+        "        raise MSEUnavailable(\"BROKER_SCHEDULE_STALE: automatic broker hours require a fresh snapshot\")\n"
         "\n"
         "    def response(reason, version, refreshed=False, next_at=None):\n"
         "        return dict(ok=True, registered=True, refreshed=refreshed, reason=reason,\n"
@@ -6944,7 +7224,11 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "                    next_refresh_at=next_at if next_at is not None else now + REFRESH_MIN_SECONDS,\n"
         "                    auto_refresh_capable=True)\n"
         "\n"
-        "    if previous and now < previous[\"published_at_utc\"] + REFRESH_MIN_SECONDS and previous[\"valid_until_utc\"] > now:\n"
+        "    broker_changed = broker_evidence is not None and (previous_proof is None\n"
+        "        or broker_evidence[\"server_midnight\"] != previous_proof.get(\"server_midnight\")\n"
+        "        or broker_evidence[\"snapshot\"][\"symbols\"] != previous_proof.get(\"snapshot\", {}).get(\"symbols\"))\n"
+        "    if (previous and now < previous[\"published_at_utc\"] + REFRESH_MIN_SECONDS and previous[\"valid_until_utc\"] > now\n"
+        "            and not broker_changed):\n"
         "        return response(\"THROTTLED\", previous, next_at=previous[\"published_at_utc\"] + REFRESH_MIN_SECONDS)\n"
         "    # The base is an approved, immutable nominal schedule. Do not silently\n"
         "    # extrapolate exchange/DST rules when its finite coverage runs out.\n"
@@ -6962,13 +7246,20 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "    sources = [row[\"snapshot_sha256\"] for row in source_rows]\n"
         "    if len(sources) > REFRESH_MAX_SOURCES or sum(row[\"event_bytes\"] for row in source_rows) > REFRESH_MAX_SOURCE_BYTES:\n"
         "        raise MSEUnavailable(\"HOLIDAY_SOURCE_LIMIT_EXCEEDED: automatic publication refuses truncated evidence\")\n"
-        "    if previous and sorted(previous[\"source_snapshots\"]) == sources and previous[\"valid_until_utc\"] > now + REFRESH_RENEW_BEFORE_SECONDS:\n"
+        "    if broker_evidence is None and previous and sorted(previous[\"source_snapshots\"]) == sources and previous[\"valid_until_utc\"] > now + REFRESH_RENEW_BEFORE_SECONDS:\n"
         "        return response(\"UNCHANGED\", previous)\n"
+        "    valid_until = now + REFRESH_VALID_SECONDS\n"
+        "    if broker_evidence is not None:\n"
+        "        valid_until = min(valid_until, broker_evidence[\"valid_until_utc\"])\n"
+        "    elif previous_proof:\n"
+        "        valid_until = min(valid_until, previous_proof[\"valid_until_utc\"])\n"
         "    document = dict(account_login=identity.account_login, env=identity.env, broker_server=identity.broker_server,\n"
         "                    base_calendar_sha256=owner[\"calendar_sha256\"], source_snapshots=sources,\n"
         "                    exceptions=previous[\"exceptions\"] if previous else [],\n"
-        "                    published_at_utc=now, valid_until_utc=now + REFRESH_VALID_SECONDS)\n"
-        "    result = prepare_publication(cursor, document)\n"
+        "                    published_at_utc=now, valid_until_utc=valid_until)\n"
+        "    result = prepare_publication(cursor, document, broker_evidence=broker_evidence)\n"
+        "    if broker_evidence is None and previous_proof:\n"
+        "        result[\"provenance\"][\"broker_schedule\"] = previous_proof\n"
         "    if previous:\n"
         "        rows = read_published_sessions(cursor, *scope, previous[\"calendar_sha256\"],\n"
         "                                       previous[\"coverage_from_utc\"], previous[\"coverage_to_utc\"], REFRESH_MAX_SESSIONS + 1)\n"
@@ -7100,7 +7391,11 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "        raise MSEUnavailable(\"published calendar belongs to a different base calendar\")\n"
         "    if calendar[\"coverage_from_utc\"] > int(lower.timestamp()) or calendar[\"coverage_to_utc\"] < int(upper.timestamp()):\n"
         "        raise MSEUnavailable(\"registered calendar does not cover the bootstrap window\")\n"
-        "    if calendar[\"valid_until_utc\"] <= now:\n"
+        "    calendar_expired = calendar[\"valid_until_utc\"] <= now\n"
+        "    # A restarted RM needs its registered symbols/clock to collect fresh broker\n"
+        "    # proof. Return that context without extending expired proof validity.\n"
+        "    # Both the runtime readiness guard and server entry gate retain the expiry.\n"
+        "    if calendar_expired and not calendar.get(\"provenance\", {}).get(\"broker_schedule\"):\n"
         "        raise MSEUnavailable(\"published holiday calendar has expired\")\n"
         "    sessions = read_published_sessions(cursor, *version_scope, owner[\"calendar_sha256\"], int(lower.timestamp()), int(upper.timestamp()), MAX_SESSIONS + 1)\n"
         "    allowed_symbols = {row[\"symbol\"] for row in symbols}\n"
@@ -7134,6 +7429,7 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "                \"owner_epoch\": owner[\"owner_epoch\"], \"server_utc\": now, \"parameters\": dict(CORE_PARAMETERS),\n"
         "                \"symbols\": symbols, \"sessions\": sessions, \"clock_segments\": segments,\n"
         "                \"calendar_published_at\": calendar[\"published_at_utc\"], \"calendar_valid_until\": calendar[\"valid_until_utc\"],\n"
+        "                \"calendar_expired\": calendar_expired,\n"
         "                \"calendar_provenance\": calendar.get(\"provenance\", {}),\n"
         "                **{key: calendar[key] for key in (\"coverage_from_utc\", \"coverage_to_utc\", \"calendar_source\", \"calendar_status\")},\n"
         "                **{key: owner[key] for key in HASH_FIELDS}}\n"
@@ -8084,7 +8380,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.29-mse-enforce"
+CODE_VERSION = "v1.30-mse-broker-sessions"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -14447,7 +14743,7 @@ async def config_ui_page(request: Request):
 
 
 @app.get("/config-ui/api/accounts")
-async def config_ui_accounts(request: Request):
+def config_ui_accounts(request: Request):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -14475,7 +14771,7 @@ async def config_ui_accounts(request: Request):
 
 
 @app.get("/config-ui/api/bots")
-async def config_ui_bots(request: Request, account_login: int):
+def config_ui_bots(request: Request, account_login: int):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -14521,7 +14817,7 @@ async def config_ui_bots(request: Request, account_login: int):
 
 
 @app.get("/config-ui/api/params")
-async def config_ui_params(request: Request, account_login: int, bot: str):
+def config_ui_params(request: Request, account_login: int, bot: str):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -14616,7 +14912,7 @@ async def config_ui_params(request: Request, account_login: int, bot: str):
 
 
 @app.get("/config-ui/api/param-catalog")
-async def config_ui_param_catalog(request: Request, account_login: int, bot: str):
+def config_ui_param_catalog(request: Request, account_login: int, bot: str):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -14682,7 +14978,7 @@ async def config_ui_param_catalog(request: Request, account_login: int, bot: str
 
 
 @app.post("/config-ui/api/param-catalog/save")
-async def config_ui_param_catalog_save(req: ParamCatalogSaveRequest, request: Request):
+def config_ui_param_catalog_save(req: ParamCatalogSaveRequest, request: Request):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -14815,7 +15111,7 @@ async def config_ui_param_catalog_save(req: ParamCatalogSaveRequest, request: Re
 
 
 @app.get("/config-ui/api/choices-bulk")
-async def config_ui_choices_bulk(request: Request, bot: str):
+def config_ui_choices_bulk(request: Request, bot: str):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -14849,7 +15145,7 @@ async def config_ui_choices_bulk(request: Request, bot: str):
 
 
 @app.get("/config-ui/api/choices")
-async def config_ui_choices(request: Request, bot: str, input_param: str):
+def config_ui_choices(request: Request, bot: str, input_param: str):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -14879,7 +15175,7 @@ async def config_ui_choices(request: Request, bot: str, input_param: str):
 
 
 @app.get("/config-ui/api/analytics/profit-by-source")
-async def config_ui_analytics_profit_by_source(
+def config_ui_analytics_profit_by_source(
     request: Request,
     year: Optional[int] = None,
     month: Optional[int] = None,
@@ -15026,7 +15322,7 @@ async def config_ui_analytics_profit_by_source(
 
 
 @app.get("/config-ui/api/copy-target-accounts")
-async def config_ui_copy_target_accounts(request: Request, source_account_login: int, bot: str):
+def config_ui_copy_target_accounts(request: Request, source_account_login: int, bot: str):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15085,7 +15381,7 @@ async def config_ui_copy_target_accounts(request: Request, source_account_login:
 
 
 @app.get("/config-ui/api/runtime-status")
-async def config_ui_runtime_status(request: Request, account_login: Optional[List[int]] = Query(None)):
+def config_ui_runtime_status(request: Request, account_login: Optional[List[int]] = Query(None)):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15142,7 +15438,7 @@ async def config_ui_runtime_status(request: Request, account_login: Optional[Lis
 
 
 @app.get("/config-ui/api/config-application")
-async def config_ui_config_application(request: Request, bot: str, account_login: List[int] = Query(...)):
+def config_ui_config_application(request: Request, bot: str, account_login: List[int] = Query(...)):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15192,7 +15488,7 @@ async def config_ui_config_application(request: Request, bot: str, account_login
 
 
 @app.get("/config-ui/api/rm-state")
-async def config_ui_rm_state(request: Request, account_login: Optional[List[int]] = Query(None)):
+def config_ui_rm_state(request: Request, account_login: Optional[List[int]] = Query(None)):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15419,7 +15715,7 @@ def request_account_scale_retry(cur, account, actor, req, preview=None):
 
 
 @app.get("/config-ui/api/account-scale-retry")
-async def config_ui_account_scale_retry(request: Request, account_login: int):
+def config_ui_account_scale_retry(request: Request, account_login: int):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15444,7 +15740,7 @@ async def config_ui_account_scale_retry(request: Request, account_login: int):
 
 
 @app.post("/config-ui/api/rm-command")
-async def config_ui_rm_command(req: RmControlCommandRequest, request: Request):
+def config_ui_rm_command(req: RmControlCommandRequest, request: Request):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15500,7 +15796,7 @@ async def config_ui_rm_command(req: RmControlCommandRequest, request: Request):
 
 
 @app.get("/config-ui/api/recommendations")
-async def config_ui_recommendations(request: Request, account_login: int):
+def config_ui_recommendations(request: Request, account_login: int):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15524,7 +15820,7 @@ async def config_ui_recommendations(request: Request, account_login: int):
 
 
 @app.post("/config-ui/api/recommendations/{recommendation_id}/approve")
-async def config_ui_recommendation_approve(recommendation_id: int, req: RecommendationDecisionRequest, request: Request):
+def config_ui_recommendation_approve(recommendation_id: int, req: RecommendationDecisionRequest, request: Request):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15635,7 +15931,7 @@ async def config_ui_recommendation_approve(recommendation_id: int, req: Recommen
 
 
 @app.post("/config-ui/api/recommendations/{recommendation_id}/reject")
-async def config_ui_recommendation_reject(recommendation_id: int, req: RecommendationDecisionRequest, request: Request):
+def config_ui_recommendation_reject(recommendation_id: int, req: RecommendationDecisionRequest, request: Request):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15681,7 +15977,7 @@ async def config_ui_recommendation_reject(recommendation_id: int, req: Recommend
 
 
 @app.post("/config-ui/api/validate")
-async def config_ui_validate(req: ConfigUiSaveRequest, request: Request):
+def config_ui_validate(req: ConfigUiSaveRequest, request: Request):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15705,7 +16001,7 @@ async def config_ui_validate(req: ConfigUiSaveRequest, request: Request):
 
 
 @app.post("/config-ui/api/save")
-async def config_ui_save(req: ConfigUiSaveRequest, request: Request):
+def config_ui_save(req: ConfigUiSaveRequest, request: Request):
     _, actor, auth = require_config_ui_api(request)
     if auth:
         return auth
@@ -15847,7 +16143,7 @@ async def config_ui_save(req: ConfigUiSaveRequest, request: Request):
 
 
 @app.post("/bot-runtime/recommendation/next-notification")
-async def bot_runtime_recommendation_next_notification(req: BotRuntimeBaseRequest, request: Request):
+def bot_runtime_recommendation_next_notification(req: BotRuntimeBaseRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16070,7 +16366,7 @@ def bot_runtime_optional_account_scale(cur, req):
 
 
 @app.post("/bot-runtime/account-scale")
-async def bot_runtime_account_scale(req: BotRuntimeAccountScaleRequest, request: Request):
+def bot_runtime_account_scale(req: BotRuntimeAccountScaleRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16093,7 +16389,7 @@ async def bot_runtime_account_scale(req: BotRuntimeAccountScaleRequest, request:
 
 
 @app.post("/bot-runtime/config/current")
-async def bot_runtime_config_current(req: BotRuntimeBaseRequest, request: Request):
+def bot_runtime_config_current(req: BotRuntimeBaseRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16184,7 +16480,7 @@ async def bot_runtime_config_current(req: BotRuntimeBaseRequest, request: Reques
 
 
 @app.post("/bot-runtime/config/resolve-on-init")
-async def bot_runtime_config_resolve_on_init(req: BotRuntimeResolveOnInitRequest, request: Request):
+def bot_runtime_config_resolve_on_init(req: BotRuntimeResolveOnInitRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16348,7 +16644,7 @@ async def bot_runtime_config_resolve_on_init(req: BotRuntimeResolveOnInitRequest
 
 
 @app.post("/bot-runtime/rm-state/update")
-async def bot_runtime_rm_state_update(req: BotRuntimeRmStateUpdateRequest, request: Request):
+def bot_runtime_rm_state_update(req: BotRuntimeRmStateUpdateRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16394,7 +16690,7 @@ async def bot_runtime_rm_state_update(req: BotRuntimeRmStateUpdateRequest, reque
 
 
 @app.post("/bot-runtime/cac-state/update")
-async def bot_runtime_cac_state_update(req: BotRuntimeCacStateUpdateRequest, request: Request):
+def bot_runtime_cac_state_update(req: BotRuntimeCacStateUpdateRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16426,7 +16722,7 @@ async def bot_runtime_cac_state_update(req: BotRuntimeCacStateUpdateRequest, req
 
 
 @app.post("/bot-runtime/rm-state")
-async def bot_runtime_rm_state(req: BotRuntimeBaseRequest, request: Request):
+def bot_runtime_rm_state(req: BotRuntimeBaseRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16465,7 +16761,7 @@ async def bot_runtime_rm_state(req: BotRuntimeBaseRequest, request: Request):
 
 
 @app.post("/bot-runtime/rm-state/ack")
-async def bot_runtime_rm_state_ack(req: BotRuntimeRmStateAckRequest, request: Request):
+def bot_runtime_rm_state_ack(req: BotRuntimeRmStateAckRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16535,7 +16831,7 @@ async def bot_runtime_rm_state_ack(req: BotRuntimeRmStateAckRequest, request: Re
 
 
 @app.post("/bot-runtime/command/next")
-async def bot_runtime_command_next(req: BotRuntimeBaseRequest, request: Request):
+def bot_runtime_command_next(req: BotRuntimeBaseRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16608,7 +16904,7 @@ async def bot_runtime_command_next(req: BotRuntimeBaseRequest, request: Request)
 
 
 @app.post("/bot-runtime/command/finish")
-async def bot_runtime_command_finish(req: BotRuntimeFinishRequest, request: Request):
+def bot_runtime_command_finish(req: BotRuntimeFinishRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16673,7 +16969,7 @@ async def bot_runtime_command_finish(req: BotRuntimeFinishRequest, request: Requ
 
 
 @app.post("/bot-runtime/status")
-async def bot_runtime_status(req: BotRuntimeStatusRequest, request: Request):
+def bot_runtime_status(req: BotRuntimeStatusRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -16796,7 +17092,7 @@ def bot_runtime_sl_writer_identity(req):
 
 
 @app.post("/bot-runtime/sl-pause/bootstrap")
-async def bot_runtime_sl_pause_bootstrap(req: BotRuntimeSlPauseBootstrapRequest, request: Request):
+def bot_runtime_sl_pause_bootstrap(req: BotRuntimeSlPauseBootstrapRequest, request: Request):
     """Return bounded recovery evidence without claiming ownership or readiness."""
     auth = require_bot_runtime_api(request)
     if auth:
@@ -16831,7 +17127,7 @@ async def bot_runtime_sl_pause_bootstrap(req: BotRuntimeSlPauseBootstrapRequest,
 
 
 @app.post("/bot-runtime/sl-pause/claim")
-async def bot_runtime_sl_pause_claim(req: BotRuntimeSlPauseClaimRequest, request: Request):
+def bot_runtime_sl_pause_claim(req: BotRuntimeSlPauseClaimRequest, request: Request):
     """Claim a fenced SHADOW producer lease; this is not trading readiness."""
     auth = require_bot_runtime_api(request)
     if auth:
@@ -16877,7 +17173,7 @@ async def bot_runtime_sl_pause_claim(req: BotRuntimeSlPauseClaimRequest, request
 
 
 @app.post("/bot-runtime/sl-pause/shadow-sync")
-async def bot_runtime_sl_pause_shadow_sync(req: BotRuntimeSlPauseShadowRequest, request: Request):
+def bot_runtime_sl_pause_shadow_sync(req: BotRuntimeSlPauseShadowRequest, request: Request):
     """Publish eleven verified streams atomically, without enabling a live gate."""
     auth = require_bot_runtime_api(request)
     if auth:
@@ -16922,7 +17218,7 @@ async def bot_runtime_sl_pause_shadow_sync(req: BotRuntimeSlPauseShadowRequest, 
         conn.close()
 
 
-async def _bot_runtime_sl_runtime_operation(req, request, operation):
+def _bot_runtime_sl_runtime_operation(req, request, operation):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -17005,26 +17301,26 @@ async def _bot_runtime_sl_runtime_operation(req, request, operation):
 
 @app.post("/bot-runtime/sl-pause/runtime-bootstrap")
 async def bot_runtime_sl_runtime_bootstrap(req: BotRuntimeSlPauseRuntimeBootstrapRequest, request: Request):
-    return await _bot_runtime_sl_runtime_operation(req, request, "bootstrap")
+    return await run_in_threadpool(_bot_runtime_sl_runtime_operation, req, request, "bootstrap")
 
 
 @app.post("/bot-runtime/sl-pause/runtime-policy")
 async def bot_runtime_sl_runtime_policy(req: BotRuntimeSlPauseRuntimePolicyRequest, request: Request):
-    return await _bot_runtime_sl_runtime_operation(req, request, "policy")
+    return await run_in_threadpool(_bot_runtime_sl_runtime_operation, req, request, "policy")
 
 
 @app.post("/bot-runtime/sl-pause/runtime-sync")
 async def bot_runtime_sl_runtime_sync(req: BotRuntimeSlPauseRuntimeSyncRequest, request: Request):
-    return await _bot_runtime_sl_runtime_operation(req, request, "sync")
+    return await run_in_threadpool(_bot_runtime_sl_runtime_operation, req, request, "sync")
 
 
 @app.post("/bot-runtime/sl-pause/manual-release")
 async def bot_runtime_sl_manual_release(req: BotRuntimeSlPauseManualRequest, request: Request):
-    return await _bot_runtime_sl_runtime_operation(req, request, "manual")
+    return await run_in_threadpool(_bot_runtime_sl_runtime_operation, req, request, "manual")
 
 
 @app.post("/bot-runtime/sl-pause/gate")
-async def bot_runtime_sl_gate(req: BotRuntimeSlPauseGateRequest, request: Request):
+def bot_runtime_sl_gate(req: BotRuntimeSlPauseGateRequest, request: Request):
     auth = require_bot_runtime_api(request)
     if auth:
         return auth
@@ -17061,11 +17357,11 @@ async def bot_runtime_sl_gate(req: BotRuntimeSlPauseGateRequest, request: Reques
 
 @app.post("/bot-runtime/sl-pause/manual-invalidate")
 async def bot_runtime_sl_manual_invalidate(req: BotRuntimeSlPauseManualInvalidateRequest, request: Request):
-    return await _bot_runtime_sl_runtime_operation(req, request, "invalidate")
+    return await run_in_threadpool(_bot_runtime_sl_runtime_operation, req, request, "invalidate")
 
 
 @app.get("/bot-runtime/entry-diagnostics")
-async def bot_runtime_entry_diagnostics(
+def bot_runtime_entry_diagnostics(
     request: Request, account_login: int, broker_server: str, bot_kind: str, env: str = "prod",
 ):
     """Read-only observations. This route never releases a gate or expires state."""
@@ -17263,7 +17559,7 @@ async def bot_runtime_entry_diagnostics(
         conn.close()
 
 @app.post("/db/read")
-async def db_read(req: DbReadRequest, request: Request):
+def db_read(req: DbReadRequest, request: Request):
     auth = require_api_key(request)
     if auth:
         return auth
@@ -17315,7 +17611,7 @@ async def db_read(req: DbReadRequest, request: Request):
         conn.close()
 
 @app.post("/db/delete")
-async def db_delete(req: DbDeleteRequest, request: Request):
+def db_delete(req: DbDeleteRequest, request: Request):
     auth = require_api_key(request)
     if auth:
         return auth
@@ -17354,7 +17650,7 @@ async def db_delete(req: DbDeleteRequest, request: Request):
 
 
 @app.post("/db/write")
-async def db_write(req: DbWriteRequest, request: Request):
+def db_write(req: DbWriteRequest, request: Request):
     auth = require_api_key(request)
     if auth:
         return auth
