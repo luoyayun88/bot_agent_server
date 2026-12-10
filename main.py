@@ -8294,12 +8294,18 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "                   \"AND h.start_utc<=%s AND h.end_utc>%s ORDER BY h.symbol,h.start_utc\",\n"
         "                   (scope[2], owner[\"param_sha256\"], scope[1], scope[0], owner[\"holiday_calendar_sha256\"], payload[\"symbols\"], now, now))\n"
         "    sessions = _all(cursor)\n"
-        "    cursor.execute(\"SELECT DISTINCT ON(e.symbol,e.leg_id,e.session_start) e.*,to_jsonb(h) AS pinned_session \"\n"
-        "                   \"FROM mse.eval e JOIN mse.holiday_session h ON h.account_login=e.account_login AND h.env=e.env \"\n"
-        "                   \"AND h.calendar_sha256=e.calendar_sha256 AND h.symbol=e.symbol AND h.leg_id=e.leg_id AND h.start_utc=e.session_start \"\n"
+        "    # Keep the original joined-row selection, including orphan fallback and\n"
+        "    # old-run/config evidence. Parameterized lookups avoid scanning every\n"
+        "    # archived calendar; convert only the selected pinned rows to JSON.\n"
+        "    cursor.execute(\"SELECT (selected.evaluation_row).*,to_jsonb(selected.pinned_row) AS pinned_session FROM (\"\n"
+        "                   \"SELECT DISTINCT ON(e.symbol,e.leg_id,e.session_start) e AS evaluation_row,h AS pinned_row \"\n"
+        "                   \"FROM mse.eval e JOIN LATERAL (SELECT hs.* FROM mse.holiday_session hs \"\n"
+        "                   \"WHERE hs.account_login=e.account_login AND hs.env=e.env \"\n"
+        "                   \"AND hs.calendar_sha256=e.calendar_sha256 AND hs.symbol=e.symbol \"\n"
+        "                   \"AND hs.leg_id=e.leg_id AND hs.start_utc=e.session_start OFFSET 0) h ON TRUE \"\n"
         "                   \"WHERE e.env=%s AND e.account_login=%s AND e.broker_server=%s AND e.symbol=ANY(%s) \"\n"
         "                   \"AND e.session_start<=%s AND e.session_end>%s \"\n"
-        "                   \"ORDER BY e.symbol,e.leg_id,e.session_start,e.bar_time DESC,e.received_at DESC\",\n"
+        "                   \"ORDER BY e.symbol,e.leg_id,e.session_start,e.bar_time DESC,e.received_at DESC) selected\",\n"
         "                   (*scope, payload[\"symbols\"], now, now))\n"
         "    evaluations = _all(cursor)\n"
         "    for symbol in sorted(payload[\"symbols\"]):\n"
@@ -8386,7 +8392,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.34-mse-broker-sessions"
+CODE_VERSION = "v1.35-mse-broker-sessions"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
