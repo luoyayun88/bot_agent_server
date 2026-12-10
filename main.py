@@ -8380,7 +8380,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.32-mse-broker-sessions"
+CODE_VERSION = "v1.33-mse-broker-sessions"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -17393,6 +17393,10 @@ def bot_runtime_sl_gate(req: BotRuntimeSlPauseGateRequest, request: Request):
     try:
         conn.autocommit = False
         with conn.cursor(cursor_factory=DictCursor) as cur:
+            # Consumer polls must not occupy the whole pool while the RM
+            # publishes one atomic account frame. A timeout rolls back the
+            # entire poll; the client retains its existing bounded gate lease.
+            cur.execute("SET LOCAL lock_timeout = '50ms'")
             if not sl_tables_available(cur) or not runtime_schema_available(cur):
                 return bot_runtime_json_error(503, "SL Pause gate schema is not installed")
             gate = consumer_gate(cur, scope, bot, instance, payload)
@@ -17406,6 +17410,10 @@ def bot_runtime_sl_gate(req: BotRuntimeSlPauseGateRequest, request: Request):
         return bot_runtime_json_error(400, str(exc))
     except Exception as exc:
         conn.rollback()
+        if getattr(exc, "pgcode", None) == "55P03":
+            response = bot_runtime_json_error(503, "SL account busy; retry later")
+            response.headers["Retry-After"] = "1"
+            return response
         return bot_runtime_json_error(500, first_error_line(exc))
     finally:
         conn.close()
