@@ -8380,7 +8380,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.31-mse-broker-sessions"
+CODE_VERSION = "v1.32-mse-broker-sessions"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -16400,6 +16400,11 @@ def bot_runtime_optional_account_scale(cur, req):
     # necessary for trading EAs on a compatible server.
     cur.execute("SAVEPOINT runtime_account_scale")
     try:
+        # Optional scale work must not hold command/runtime locks behind another
+        # profile owner. This bounds each lock wait, including cold INSERT.
+        cur.execute("SELECT current_setting('lock_timeout') AS lock_timeout")
+        previous_lock_timeout = cur.fetchone()["lock_timeout"]
+        cur.execute("SET LOCAL lock_timeout = '50ms'")
         payload = dict(metadata)
         payload.update(env=req.env, account_login=req.account_login, bot_kind=req.bot_kind,
                        bot_id=req.bot_id, source_id=req.source_id or req.bot_id,
@@ -16407,6 +16412,7 @@ def bot_runtime_optional_account_scale(cur, req):
         parsed = BotRuntimeAccountScaleRequest(**payload)
         data = parsed.model_dump() if hasattr(parsed, "model_dump") else parsed.dict()
         snapshot = bot_runtime_account_scale_in_transaction(cur, data)
+        cur.execute("SELECT set_config('lock_timeout', %s, true)", (previous_lock_timeout,))
         cur.execute("RELEASE SAVEPOINT runtime_account_scale")
         return snapshot
     except Exception as exc:
