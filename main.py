@@ -7040,12 +7040,18 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "    names = SESSION_FIELDS\n"
         "    sql = \"INSERT INTO mse.holiday_session(account_login,env,calendar_sha256,\" + \",\".join(names) + \") VALUES\"\n"
         "    row_sql = \"(\" + \",\".join([\"%s\"] * (len(names) + 3)) + \")\"\n"
-        "    # Bound each statement, without thousands of network round trips. Deferred\n"
-        "    # schema constraints still reject an incomplete edition at commit.\n"
-        "    for offset in range(0, len(result[\"sessions\"]), 128):\n"
-        "        batch = result[\"sessions\"][offset:offset + 128]\n"
-        "        values = [value for row in batch for value in (*scope, *[row[name] for name in names])]\n"
-        "        cursor.execute(sql + \",\".join([row_sql] * len(batch)), values)\n"
+        "    # Keep each statement at 32 rows while sending up to 32 statements per\n"
+        "    # round trip. PostgreSQL applies statement_timeout to each statement in a\n"
+        "    # simple-query message; the caller's transaction and deferred completeness\n"
+        "    # constraint still reject the entire edition if any statement fails.\n"
+        "    for offset in range(0, len(result[\"sessions\"]), 32 * 32):\n"
+        "        group = result[\"sessions\"][offset:offset + 32 * 32]\n"
+        "        statements, values = [], []\n"
+        "        for start in range(0, len(group), 32):\n"
+        "            batch = group[start:start + 32]\n"
+        "            statements.append(sql + \",\".join([row_sql] * len(batch)))\n"
+        "            values.extend(value for row in batch for value in (*scope, *[row[name] for name in names]))\n"
+        "        cursor.execute(\";\".join(statements), values)\n"
         "    return {\"ok\": True, \"duplicate\": False, \"calendar_sha256\": result[\"calendar_sha256\"], \"sessions\": len(result[\"sessions\"]), \"activated\": False}\n"
         "\n"
         "\n"
@@ -8380,7 +8386,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.33-mse-broker-sessions"
+CODE_VERSION = "v1.34-mse-broker-sessions"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -8935,7 +8941,7 @@ def config_ui_pool_wait_seconds():
 def config_ui_conn():
     db_url, _ = resolve_db_url()
     if psycopg2_pool is None:
-        return psycopg2.connect(db_url, sslmode="require")
+        return psycopg2.connect(db_url, sslmode="require", connect_timeout=2)
     limits = config_ui_pool_limits()
     global CONFIG_UI_DB_POOL, CONFIG_UI_DB_POOL_DSN, CONFIG_UI_DB_POOL_LIMITS
     with CONFIG_UI_DB_POOL_LOCK:
@@ -8946,12 +8952,17 @@ def config_ui_conn():
         ):
             if CONFIG_UI_DB_POOL is not None:
                 CONFIG_UI_DB_POOL.closeall()
-            CONFIG_UI_DB_POOL = psycopg2_pool.ThreadedConnectionPool(
+            new_pool = psycopg2_pool.ThreadedConnectionPool(
                 limits[0],
                 limits[1],
                 db_url,
                 sslmode="require",
+                connect_timeout=2,
             )
+            # psycopg2 uses minconn as the idle-retention threshold after startup.
+            # Grow lazily to maxconn, then reuse these sessions instead of reconnecting.
+            new_pool.minconn = new_pool.maxconn
+            CONFIG_UI_DB_POOL = new_pool
             CONFIG_UI_DB_POOL_DSN = db_url
             CONFIG_UI_DB_POOL_LIMITS = limits
         pool = CONFIG_UI_DB_POOL
@@ -17864,6 +17875,7 @@ def config_ui_account_scale_rows(cur, account_login, bot, rows, editor=False):
 
 def _mse_db_operation(payload, bootstrap):
     connection = None
+    stage = "acquire"
     readonly = bootstrap is True or bootstrap == "holiday_status"
     try:
         connection = config_ui_conn()
@@ -17875,6 +17887,7 @@ def _mse_db_operation(payload, bootstrap):
             operation = _mse_holiday_refresh if bootstrap == "holiday_refresh" else {True: _mse_read_bootstrap, False: _mse_ingest_packet,
                          "holiday_status": _mse_holiday_status, "holiday_ingest": _mse_holiday_ingest,
                          "telemetry": _mse_ingest_telemetry, "gate": _mse_read_gate}[bootstrap]
+            stage = "operation"
             result = operation(cursor, payload)
             if bootstrap == "telemetry":
                 _mse_renew_producer(cursor, payload)
@@ -17884,6 +17897,7 @@ def _mse_db_operation(payload, bootstrap):
         if readonly:
             connection.rollback()
         else:
+            stage = "commit"
             connection.commit()
         return {**result, "version": CODE_VERSION}
     except _MSEError as exc:
@@ -17895,12 +17909,18 @@ def _mse_db_operation(payload, bootstrap):
         if connection is not None:
             connection.rollback()
         raise
-    except Exception:
+    except Exception as exc:
         if connection is not None:
             connection.rollback()
-        # Database exception text can contain credentials or row data.
+        # Log only bounded metadata: exception text can contain credentials or
+        # row data. SQLSTATE identifies timeout/constraint failures safely.
+        code = getattr(exc, "pgcode", None)
+        code = code if isinstance(code, str) and re.fullmatch(r"[0-9A-Z]{5}", code) else None
+        print("MSE_STORAGE_ERROR", json.dumps({"operation": str(bootstrap), "stage": stage,
+              "sqlstate": code}), flush=True)
         return JSONResponse(status_code=503,
-                            content={"ok": False, "error": "MSE storage unavailable", "version": CODE_VERSION})
+                            content={"ok": False, "error": "MSE storage unavailable", "storage_code": code,
+                                     "storage_stage": stage, "version": CODE_VERSION})
     finally:
         if connection is not None:
             connection.close()
