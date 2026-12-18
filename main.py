@@ -8736,29 +8736,30 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "                   \"AND h.start_utc<=%s AND h.end_utc>%s ORDER BY h.symbol,h.start_utc\",\n"
         "                   (scope[2], owner[\"param_sha256\"], scope[1], scope[0], owner[\"holiday_calendar_sha256\"], payload[\"symbols\"], now, now))\n"
         "    sessions = _all(cursor)\n"
-        "    # Keep the original joined-row selection, including orphan fallback and\n"
-        "    # old-run/config evidence. Parameterized lookups avoid scanning every\n"
-        "    # archived calendar; convert only the selected pinned rows to JSON.\n"
-        "    # Validated mse.eval CHECK: session_end-session_start<=28800. With end>now,\n"
-        "    # start>now-28800 is redundant and bounds the existing primary-key scan.\n"
-        "    # Look up pinned sessions once per distinct identity, independent of planner\n"
-        "    # Memoize estimates. Join all matching pins before choosing the latest eval.\n"
+        "    # The 8h bound follows from the validated session duration CHECK. All bars\n"
+        "    # in one PK prefix share the same pin lookup, so only its last active bar\n"
+        "    # can win. Keep every version until the pin join (including old runs and\n"
+        "    # configs), then compare the full rows by bar time and receipt as before.\n"
         "    cursor.execute(\"WITH candidate AS MATERIALIZED ( \"\n"
-        "                   \"SELECT e.* FROM mse.eval e \"\n"
+        "                   \"SELECT e.account_login,e.env,e.broker_server,e.symbol,e.leg_id,e.session_start,\"\n"
+        "                   \"e.param_sha256,e.calendar_sha256,e.clock_sha256,max(e.bar_time) AS bar_time \"\n"
+        "                   \"FROM mse.eval e \"\n"
         "                   \"WHERE e.env=%s AND e.account_login=%s AND e.broker_server=%s AND e.symbol=ANY(%s) \"\n"
         "                   \"AND e.session_start>%s-28800 AND e.session_start<=%s AND e.session_end>%s \"\n"
-        "                   \"), pinned AS MATERIALIZED ( \"\n"
-        "                   \"SELECT k.account_login,k.env,k.calendar_sha256,k.symbol,k.leg_id,k.session_start,h AS pinned_row \"\n"
-        "                   \"FROM (SELECT DISTINCT account_login,env,calendar_sha256,symbol,leg_id,session_start FROM candidate) k \"\n"
+        "                   \"GROUP BY e.account_login,e.env,e.broker_server,e.symbol,e.leg_id,e.session_start,\"\n"
+        "                   \"e.param_sha256,e.calendar_sha256,e.clock_sha256 \"\n"
+        "                   \") \"\n"
+        "                   \"SELECT (selected.evaluation_row).*,to_jsonb(selected.pinned_row) AS pinned_session FROM ( \"\n"
+        "                   \"SELECT DISTINCT ON(e.symbol,e.leg_id,e.session_start) e AS evaluation_row,h AS pinned_row \"\n"
+        "                   \"FROM candidate k \"\n"
         "                   \"JOIN LATERAL (SELECT hs.* FROM mse.holiday_session hs \"\n"
         "                   \"WHERE hs.account_login=k.account_login AND hs.env=k.env AND hs.calendar_sha256=k.calendar_sha256 \"\n"
         "                   \"AND hs.symbol=k.symbol AND hs.leg_id=k.leg_id AND hs.start_utc=k.session_start OFFSET 0) h ON TRUE \"\n"
-        "                   \") \"\n"
-        "                   \"SELECT (selected.evaluation_row).*,to_jsonb(selected.pinned_row) AS pinned_session FROM ( \"\n"
-        "                   \"SELECT DISTINCT ON(e.symbol,e.leg_id,e.session_start) e AS evaluation_row,h.pinned_row \"\n"
-        "                   \"FROM candidate e JOIN pinned h \"\n"
-        "                   \"ON h.account_login=e.account_login AND h.env=e.env AND h.calendar_sha256=e.calendar_sha256 \"\n"
-        "                   \"AND h.symbol=e.symbol AND h.leg_id=e.leg_id AND h.session_start=e.session_start \"\n"
+        "                   \"JOIN LATERAL (SELECT x.* FROM mse.eval x \"\n"
+        "                   \"WHERE x.env=k.env AND x.broker_server=k.broker_server AND x.account_login=k.account_login \"\n"
+        "                   \"AND x.symbol=k.symbol AND x.leg_id=k.leg_id AND x.session_start=k.session_start \"\n"
+        "                   \"AND x.param_sha256=k.param_sha256 AND x.calendar_sha256=k.calendar_sha256 \"\n"
+        "                   \"AND x.clock_sha256=k.clock_sha256 AND x.bar_time=k.bar_time OFFSET 0) e ON TRUE \"\n"
         "                   \"ORDER BY e.symbol,e.leg_id,e.session_start,e.bar_time DESC,e.received_at DESC) selected \",\n"
         "                   (*scope, payload[\"symbols\"], now, now, now))\n"
         "    evaluations = _all(cursor)\n"
@@ -9050,27 +9051,30 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "                   \"AND h.prior_utc<=%s AND h.end_utc>%s ORDER BY h.symbol,h.start_utc\",\n"
         "                   (scope[2], owner[\"param_sha256\"], scope[1], scope[0], owner[\"holiday_calendar_sha256\"], symbols, now, now))\n"
         "    sessions = _all(cursor)\n"
-        "    # Exact API135 selection: latest joined evidence, including invalid run/config.\n"
-        "    # Validated mse.eval CHECK: session_end-session_start<=28800. With end>now,\n"
-        "    # start>now-28800 is redundant and bounds the existing primary-key scan.\n"
-        "    # Look up pinned sessions once per distinct identity, independent of planner\n"
-        "    # Memoize estimates. Join all matching pins before choosing the latest eval.\n"
+        "    # The 8h bound follows from the validated session duration CHECK. All bars\n"
+        "    # in one PK prefix share the same pin lookup, so only its last active bar\n"
+        "    # can win. Keep every version until the pin join (including old runs and\n"
+        "    # configs), then compare the full rows by bar time and receipt as before.\n"
         "    cursor.execute(\"WITH candidate AS MATERIALIZED ( \"\n"
-        "                   \"SELECT e.* FROM mse.eval e \"\n"
+        "                   \"SELECT e.account_login,e.env,e.broker_server,e.symbol,e.leg_id,e.session_start,\"\n"
+        "                   \"e.param_sha256,e.calendar_sha256,e.clock_sha256,max(e.bar_time) AS bar_time \"\n"
+        "                   \"FROM mse.eval e \"\n"
         "                   \"WHERE e.env=%s AND e.account_login=%s AND e.broker_server=%s AND e.symbol=ANY(%s) \"\n"
         "                   \"AND e.session_start>%s-28800 AND e.session_start<=%s AND e.session_end>%s \"\n"
-        "                   \"), pinned AS MATERIALIZED ( \"\n"
-        "                   \"SELECT k.account_login,k.env,k.calendar_sha256,k.symbol,k.leg_id,k.session_start,h AS pinned_row \"\n"
-        "                   \"FROM (SELECT DISTINCT account_login,env,calendar_sha256,symbol,leg_id,session_start FROM candidate) k \"\n"
+        "                   \"GROUP BY e.account_login,e.env,e.broker_server,e.symbol,e.leg_id,e.session_start,\"\n"
+        "                   \"e.param_sha256,e.calendar_sha256,e.clock_sha256 \"\n"
+        "                   \") \"\n"
+        "                   \"SELECT (selected.evaluation_row).*,to_jsonb(selected.pinned_row) AS pinned_session FROM ( \"\n"
+        "                   \"SELECT DISTINCT ON(e.symbol,e.leg_id,e.session_start) e AS evaluation_row,h AS pinned_row \"\n"
+        "                   \"FROM candidate k \"\n"
         "                   \"JOIN LATERAL (SELECT hs.* FROM mse.holiday_session hs \"\n"
         "                   \"WHERE hs.account_login=k.account_login AND hs.env=k.env AND hs.calendar_sha256=k.calendar_sha256 \"\n"
         "                   \"AND hs.symbol=k.symbol AND hs.leg_id=k.leg_id AND hs.start_utc=k.session_start OFFSET 0) h ON TRUE \"\n"
-        "                   \") \"\n"
-        "                   \"SELECT (selected.evaluation_row).*,to_jsonb(selected.pinned_row) AS pinned_session FROM ( \"\n"
-        "                   \"SELECT DISTINCT ON(e.symbol,e.leg_id,e.session_start) e AS evaluation_row,h.pinned_row \"\n"
-        "                   \"FROM candidate e JOIN pinned h \"\n"
-        "                   \"ON h.account_login=e.account_login AND h.env=e.env AND h.calendar_sha256=e.calendar_sha256 \"\n"
-        "                   \"AND h.symbol=e.symbol AND h.leg_id=e.leg_id AND h.session_start=e.session_start \"\n"
+        "                   \"JOIN LATERAL (SELECT x.* FROM mse.eval x \"\n"
+        "                   \"WHERE x.env=k.env AND x.broker_server=k.broker_server AND x.account_login=k.account_login \"\n"
+        "                   \"AND x.symbol=k.symbol AND x.leg_id=k.leg_id AND x.session_start=k.session_start \"\n"
+        "                   \"AND x.param_sha256=k.param_sha256 AND x.calendar_sha256=k.calendar_sha256 \"\n"
+        "                   \"AND x.clock_sha256=k.clock_sha256 AND x.bar_time=k.bar_time OFFSET 0) e ON TRUE \"\n"
         "                   \"ORDER BY e.symbol,e.leg_id,e.session_start,e.bar_time DESC,e.received_at DESC) selected \",\n"
         "                   (*scope, symbols, now, now, now))\n"
         "    evaluations = _all(cursor)\n"
@@ -9178,7 +9182,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.42-mse-gate-batch"
+CODE_VERSION = "v1.43-mse-concurrent-read"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -17111,21 +17115,41 @@ def bot_runtime_account_scale_in_transaction(cur, payload):
     """
     data = account_scale_validate_request(payload)
     scope = (data["env"], data["account_login"], data["account_server"])
-    initial = account_scale_new_profile(*scope)
-    cur.execute(
-        """INSERT INTO bot_param.account_lot_scale_profile
-             (env, account_login, account_server, profile_json)
-           VALUES (%s, %s, %s, %s::jsonb)
-           ON CONFLICT (env, account_login, account_server) DO NOTHING""",
-        (*scope, json.dumps(initial, allow_nan=False)),
-    )
-    cur.execute(
-        """SELECT profile_json FROM bot_param.account_lot_scale_profile
-           WHERE env=%s AND account_login=%s AND account_server=%s FOR UPDATE""", scope,
-    )
-    profile_row = cur.fetchone()
-    if not profile_row:
-        raise ValueError("account-scale profile could not be locked")
+    # The owning RM, retirement and every transition continue to take
+    # FOR UPDATE. Plain followers can overlap only on an immutable profile.
+    # The later retirement and owner reads must see the lock holder's commit.
+    shared = False
+    if data["bot_kind"] in {"n4", "n5", "n6", "n7", "n8", "n9", "n10", "n11", "n12", "n13"}:
+        cur.execute(
+            """SELECT profile_json FROM bot_param.account_lot_scale_profile
+               WHERE env=%s AND account_login=%s AND account_server=%s
+                 AND profile_json->>'state'='WAITING'
+                 AND profile_json->'candidate_revision'='0'::jsonb
+                 AND (COALESCE(profile_json->'retry_grant','null'::jsonb)='null'::jsonb
+                      OR profile_json #>> '{retry_grant,status}'='completed')
+                 AND profile_json->>'owner_instance_id' <> %s
+                 AND profile_json->>'reason' = CASE WHEN profile_json->'ever_nonunity'='true'::jsonb
+                     THEN 'active_profile' ELSE 'neutral_unity' END
+               FOR SHARE""", (*scope, data["scale_instance_id"]),
+        )
+        profile_row = cur.fetchone()
+        shared = profile_row is not None
+    if not shared:
+        initial = account_scale_new_profile(*scope)
+        cur.execute(
+            """INSERT INTO bot_param.account_lot_scale_profile
+                 (env, account_login, account_server, profile_json)
+               VALUES (%s, %s, %s, %s::jsonb)
+               ON CONFLICT (env, account_login, account_server) DO NOTHING""",
+            (*scope, json.dumps(initial, allow_nan=False)),
+        )
+        cur.execute(
+            """SELECT profile_json FROM bot_param.account_lot_scale_profile
+               WHERE env=%s AND account_login=%s AND account_server=%s FOR UPDATE""", scope,
+        )
+        profile_row = cur.fetchone()
+        if not profile_row:
+            raise ValueError("account-scale profile could not be locked")
     profile = dict(profile_row["profile_json"])
     # Polls and retirement share this profile lock. Never re-enroll a retired ID
     # or grant it a unity permit; keep its archived identity and proof immutable.
@@ -17150,11 +17174,7 @@ def bot_runtime_account_scale_in_transaction(cur, payload):
            ORDER BY scale_instance_id""", scope,
     )
     peers = [{**dict(row["instance_json"]), "last_seen_at": float(row["seen_epoch"])} for row in cur.fetchall()]
-    # Under the existing FOR UPDATE lock and after retirement checks.
-    # Only stable follower polls can omit the transition-specific reads.
-    if (data["bot_kind"] in {"n4", "n5", "n6", "n7", "n8", "n9", "n10", "n11", "n12", "n13"}
-            and profile.get("state") == "WAITING" and profile.get("candidate_revision") == 0
-            and profile.get("retry_grant") is None):
+    if shared:
         manifest, statuses = [], []
     else:
         cur.execute(
@@ -17182,6 +17202,8 @@ def bot_runtime_account_scale_in_transaction(cur, payload):
     cur.execute("SELECT extract(epoch FROM clock_timestamp()) AS now_epoch")
     now = float(cur.fetchone()["now_epoch"])
     updated, snapshot = account_scale_advance(profile, peers, manifest, statuses, data, now, saved_k)
+    if shared and updated != profile:
+        raise ValueError("account-scale follower unexpectedly changed the profile")
     if updated.get("retry_grant") != profile.get("retry_grant"):
         account_scale_update_retry_audit(cur, scope, profile.get("retry_grant"), updated.get("retry_grant"))
     cur.execute(
@@ -17189,15 +17211,20 @@ def bot_runtime_account_scale_in_transaction(cur, payload):
               (env, account_login, account_server, scale_instance_id, instance_json, last_seen_at)
            VALUES (%s, %s, %s, %s, %s::jsonb, to_timestamp(%s))
            ON CONFLICT (env, account_login, account_server, scale_instance_id)
-           DO UPDATE SET instance_json=EXCLUDED.instance_json, last_seen_at=EXCLUDED.last_seen_at""",
-        (*scope, data["scale_instance_id"], json.dumps(data, allow_nan=False), now),
+           DO UPDATE SET instance_json=EXCLUDED.instance_json, last_seen_at=EXCLUDED.last_seen_at
+           WHERE NOT %s OR bot_param.account_lot_scale_instance.last_seen_at<=EXCLUDED.last_seen_at""",
+        (*scope, data["scale_instance_id"], json.dumps(data, allow_nan=False), now, shared),
     )
-    cur.execute(
-        """UPDATE bot_param.account_lot_scale_profile
-           SET profile_json=%s::jsonb, updated_at=clock_timestamp()
-           WHERE env=%s AND account_login=%s AND account_server=%s""",
-        (json.dumps(updated, allow_nan=False), *scope),
-    )
+    if shared:
+        if cur.rowcount != 1:
+            raise ValueError("account-scale heartbeat superseded")
+    else:
+        cur.execute(
+            """UPDATE bot_param.account_lot_scale_profile
+               SET profile_json=%s::jsonb, updated_at=clock_timestamp()
+               WHERE env=%s AND account_login=%s AND account_server=%s""",
+            (json.dumps(updated, allow_nan=False), *scope),
+        )
     return snapshot
 
 
