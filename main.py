@@ -8793,6 +8793,9 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "POLICY_VERSION = \"mse_source_strict_v2_20261210\"\n"
         "MIGRATION_VERSION = \"007_mse_source_gate\"\n"
         "MIGRATION_CONTRACT = \"mse_source_gate_v2_20261210\"\n"
+        "F5_POLICY_VERSION = \"mse_f5_n12_v1_20261223\"\n"
+        "F5_MIGRATION_VERSION = \"008_mse_n12_f5\"\n"
+        "F5_MIGRATION_CONTRACT = \"mse_n12_f5_v1_20261223\"\n"
         "HORIZONS = {\"INTRADAY\", \"SWING\", \"UNCONFIRMED\"}\n"
         "STRATEGIES = {\n"
         "    \"n8\": {\"N8_CONTINUATION\": \"F3\", \"N8_REVERSAL\": \"F2\", \"N8_INSIDE_PAIR\": \"F3\"},\n"
@@ -8810,7 +8813,16 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "\n"
         "\n"
         "def validate_context_request(payload):\n"
-        "    if not gate_fields_valid(payload, \"contexts\"):\n"
+        "    legacy_fields = payload\n"
+        "    if isinstance(payload, dict) and \"swing_revision\" in payload:\n"
+        "        # Only a new N12 client can request a conditional F5 decision. The\n"
+        "        # request carries no mode, permission, server policy or trade side.\n"
+        "        if (type(payload[\"swing_revision\"]) is not int or payload[\"swing_revision\"] != 1\n"
+        "                or payload.get(\"flow_revision\") != 1\n"
+        "                or (payload.get(\"bot_kind\"), payload.get(\"bot_id\"), payload.get(\"source_id\")) != (\"n12\", \"fib\", \"fib\")):\n"
+        "            raise MSEError(\"swing_revision requires N12 Fibonacci and flow revision 1\")\n"
+        "        legacy_fields = {k: v for k, v in payload.items() if k != \"swing_revision\"}\n"
+        "    if not gate_fields_valid(legacy_fields, \"contexts\"):\n"
         "        raise MSEError(\"MSE source gate requires exact identity and contexts\")\n"
         "    if type(payload[\"schema_version\"]) is not int or payload[\"schema_version\"] != 2:\n"
         "        raise MSEError(\"unsupported MSE source gate schema_version\")\n"
@@ -8878,6 +8890,7 @@ _API_EMBEDDED_MODULE_SOURCES = {
         ")\n"
         "from _opt_bot_api_embedded.mse_gate_context_contract import (\n"
         "    MIGRATION_VERSION, MIGRATION_CONTRACT, POLICY_VERSION, STRATEGIES, PRIOR_KEYS,\n"
+        "    F5_MIGRATION_VERSION, F5_MIGRATION_CONTRACT, F5_POLICY_VERSION,\n"
         "    validate_context_request, context_key, empty_decision, scope_denial,\n"
         ")\n"
         "from _opt_bot_api_embedded.mse_runtime_contract import CORE_PARAMETERS, MSEUnavailable, digest\n"
@@ -8995,7 +9008,7 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "\n"
         "\n"
         "def swing_observation(symbol, *, now, owner, health, calendar, sessions, evaluations):\n"
-        "    \"\"\"FDD 9.5. Evidence for an N12 simulation, never an order permission.\n"
+        "    \"\"\"FDD 9.5. Market evidence only, never an order permission.\n"
         "\n"
         "    Reuse the authoritative M5 identity, calendar, pin and freshness checks.\n"
         "    Ignore the intraday family and direction only after all of them succeeded.\n"
@@ -9022,27 +9035,97 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "                valid_until=min(deadline, quote[\"liquidity_at\"] + HEARTBEAT_TTL), **quote)\n"
         "\n"
         "\n"
+        "def _f5_snapshot(cursor, payload, now):\n"
+        "    \"\"\"Independently confirm local opt-in against the applied, current Input Form.\n"
+        "\n"
+        "    The first probe works before the additive migration. Never read a missing\n"
+        "    relation, accept a retired heartbeat, or trust a client-supplied mode.\n"
+        "    \"\"\"\n"
+        "    cursor.execute(\"\"\"\n"
+        "        SELECT to_regclass('mse.gate_n12_f5_policy') IS NOT NULL AND EXISTS (\n"
+        "                 SELECT 1 FROM mse.migration_receipt WHERE version=%s AND contract=%s\n"
+        "               ) AS installed,\n"
+        "               c.active_version_no,c.config_hash,\n"
+        "               v.config_json#>'{signals,swing_mode}' AS swing_mode,\n"
+        "               v.config_json->'enabled' AS enabled,\n"
+        "               v.config_json->'allow_new_entries' AS allow_entries,\n"
+        "               r.status,r.applied_version_no,r.applied_config_hash,r.last_seen_at,\n"
+        "               r.runtime_json#>>'{mse_gate,run_id}' AS client_run\n"
+        "        FROM (SELECT 1) probe\n"
+        "        LEFT JOIN bot_param.bot_config_current c\n"
+        "          ON c.env=%s AND c.account_login=%s AND c.bot_kind='n12' AND c.bot_id='fib'\n"
+        "        LEFT JOIN bot_param.bot_config_version v\n"
+        "          ON v.config_version_id=c.active_config_id AND v.env=c.env AND v.account_login=c.account_login\n"
+        "          AND v.bot_kind=c.bot_kind AND v.bot_id=c.bot_id AND v.version_no=c.active_version_no\n"
+        "          AND v.config_hash=c.config_hash AND v.status='active'\n"
+        "          AND v.validation_status IN ('valid','manual_checked','ok') AND v.validation_errors='[]'::jsonb\n"
+        "        LEFT JOIN bot_param.bot_runtime_status r\n"
+        "          ON r.env=c.env AND r.account_login=c.account_login AND r.bot_kind=c.bot_kind\n"
+        "          AND r.bot_id=c.bot_id AND r.source_id='fib' AND r.instance_id=%s\n"
+        "        LIMIT 2\"\"\", (F5_MIGRATION_VERSION, F5_MIGRATION_CONTRACT, payload[\"env\"],\n"
+        "                     payload[\"account_login\"], payload[\"instance_id\"]))\n"
+        "    rows = _all(cursor)\n"
+        "    if len(rows) != 1:\n"
+        "        return \"F5_CONFIG_UNAVAILABLE\", None\n"
+        "    row = rows[0]\n"
+        "    if row[\"installed\"] is not True:\n"
+        "        return \"F5_POLICY_UNAVAILABLE\", None\n"
+        "    if (row[\"swing_mode\"] != \"ENFORCE\" or row[\"enabled\"] is not True or row[\"allow_entries\"] is not True):\n"
+        "        return \"F5_NOT_ENABLED\", None\n"
+        "    if (not row[\"active_version_no\"] or not row[\"config_hash\"]\n"
+        "            or row[\"applied_version_no\"] != row[\"active_version_no\"]\n"
+        "            or row[\"applied_config_hash\"] != row[\"config_hash\"]):\n"
+        "        return \"F5_CONFIG_NOT_APPLIED\", None\n"
+        "    if (row[\"status\"] != \"running\" or row[\"client_run\"] != payload[\"run_id\"]\n"
+        "            or not row[\"last_seen_at\"] or not 0 <= now - _epoch(row[\"last_seen_at\"]) < HEARTBEAT_TTL):\n"
+        "        return \"F5_CLIENT_NOT_CURRENT\", None\n"
+        "    return None, row\n"
+        "\n"
+        "\n"
+        "def _f5_decision(context, reason, market=None):\n"
+        "    # The client's fresh local F5, risk and order checks are still mandatory.\n"
+        "    result = empty_decision(context, reason=reason, matrix_row=\"F5\")\n"
+        "    result[\"policy_version\"] = F5_POLICY_VERSION\n"
+        "    if market and market[\"reason\"] == \"MARKET_CLEAR\":\n"
+        "        result.update(allowed=True, reason=\"MSE_REQUIRES_F5\", side_mask=3,\n"
+        "                      **{k: market[k] for k in (\"evaluation_id\", \"state\", \"session_start\",\n"
+        "                                                \"liquidity_at\", \"spread_limit\", \"stale_tick_seconds\")})\n"
+        "    return result\n"
+        "\n"
+        "\n"
         "def read_context_gate(cursor, payload):\n"
         "    validate_context_request(payload)\n"
         "    if not source_schema_available(cursor):\n"
         "        raise MSEUnavailable(\"MSE source gate migration is not installed\")\n"
         "    scope, now, config, mode = _client_snapshot(cursor, payload)\n"
+        "    f5 = payload.get(\"swing_revision\") == 1\n"
+        "    policy_version = F5_POLICY_VERSION if f5 else POLICY_VERSION\n"
         "    contexts = sorted(payload[\"contexts\"], key=context_key)\n"
         "    symbols = sorted({item[\"symbol\"] for item in contexts})\n"
         "    response = dict(schema_version=2, **{key: payload[key] for key in IDENTITY},\n"
-        "                    source_policy_version=POLICY_VERSION,\n"
+        "                    source_policy_version=policy_version,\n"
         "                    mode=mode if mode in {\"OFF\", \"OBSERVE\", \"ENFORCE\"} else \"ENFORCE\",\n"
         "                    server_time=now, expires_at=now+GRANT_TTL, allowed=True, reason=\"MSE_READY\", decisions=[])\n"
-        "    audit = dict(policy_version=LEGACY_POLICY_VERSION, source_policy_version=POLICY_VERSION,\n"
+        "    audit = dict(policy_version=LEGACY_POLICY_VERSION, source_policy_version=policy_version,\n"
         "                 config_version=config[\"active_version_no\"] if config else None)\n"
         "    if payload.get(\"flow_revision\"):\n"
         "        response[\"flow_revision\"] = payload[\"flow_revision\"]\n"
+        "    if f5:\n"
+        "        response[\"swing_revision\"] = 1\n"
         "    def finish_failure(reason):\n"
-        "        response.update(allowed=False, reason=reason, decisions=[empty_decision(item,\n"
+        "        response.update(allowed=False, reason=reason, decisions=[_f5_decision(item, reason) if f5 else empty_decision(item,\n"
         "            reason=scope_denial(item) or reason, matrix_row=STRATEGIES[payload[\"bot_kind\"]][item[\"strategy_key\"]]) for item in contexts])\n"
         "        return _record(cursor, response, audit)\n"
         "    if mode not in {\"OFF\", \"OBSERVE\", \"ENFORCE\"}:\n"
         "        return finish_failure(\"MSE_CONFIG_UNAVAILABLE\")\n"
+        "    if f5:\n"
+        "        if mode != \"ENFORCE\":\n"
+        "            return finish_failure(\"F5_REQUIRES_ENFORCE\")\n"
+        "        failure, client = _f5_snapshot(cursor, payload, now)\n"
+        "        if failure:\n"
+        "            return finish_failure(failure)\n"
+        "        audit.update(f5_config_version=client[\"active_version_no\"], f5_config_hash=client[\"config_hash\"])\n"
+        "        response[\"expires_at\"] = min(response[\"expires_at\"], _epoch(client[\"last_seen_at\"]) + HEARTBEAT_TTL)\n"
         "    if mode in {\"OFF\", \"OBSERVE\"}:\n"
         "        response[\"reason\"] = \"MSE_\" + mode\n"
         "        for item in contexts:\n"
@@ -9071,10 +9154,15 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "            return finish_failure(failure)\n"
         "        audit[\"calendar_handoff\"] = handoff\n"
         "        response[\"expires_at\"] = min(response[\"expires_at\"], handoff[\"valid_until_utc\"])\n"
-        "    cursor.execute(\"SELECT * FROM mse.gate_source_policy WHERE policy_version=%s AND account_login=%s AND env=%s \"\n"
+        "    table = \"mse.gate_n12_f5_policy\" if f5 else \"mse.gate_source_policy\"\n"
+        "    cursor.execute(\"SELECT * FROM \" + table + \" WHERE policy_version=%s AND account_login=%s AND env=%s \"\n"
         "                   \"AND broker_server=%s AND bot_kind=%s AND source_id=%s\",\n"
-        "                   (POLICY_VERSION, scope[1], scope[0], scope[2], payload[\"bot_kind\"], payload[\"source_id\"]))\n"
+        "                   (policy_version, scope[1], scope[0], scope[2], payload[\"bot_kind\"], payload[\"source_id\"]))\n"
         "    policies = _all(cursor)\n"
+        "    if f5 and (len(policies) != 2 or {p[\"strategy_key\"] for p in policies} != set(STRATEGIES[\"n12\"])\n"
+        "               or any(p[\"horizon\"] != \"SWING\" or p[\"matrix_row\"] != \"F5\" or p[\"status\"] != \"CONFIRMED\"\n"
+        "                      or p[\"swing_revision\"] != 1 for p in policies)):\n"
+        "        return finish_failure(\"F5_POLICY_UNAVAILABLE\")\n"
         "    audit[\"source_policies\"] = policies\n"
         "    # Include preopen F4 windows; intraday decisions below still require start<=now.\n"
         "    cursor.execute(\"SELECT h.* FROM mse.holiday_session h JOIN mse.param_symbol p ON p.account_login=h.account_login \"\n"
@@ -9130,6 +9218,17 @@ _API_EMBEDDED_MODULE_SOURCES = {
         "                  (item[\"strategy_key\"] in PRIOR_KEYS or s[\"start_utc\"] <= now)]\n"
         "        evidence = [e for e in evaluations if e[\"symbol\"] == item[\"symbol\"] and\n"
         "                    (not active or (e[\"leg_id\"], e[\"session_start\"]) == (active[0][\"leg_id\"], active[0][\"start_utc\"]))]\n"
+        "        if f5:\n"
+        "            symbol = item[\"symbol\"]\n"
+        "            if symbol not in observations:\n"
+        "                observations[symbol] = swing_observation(\n"
+        "                    symbol, now=now, owner=owner, health=health, calendar=calendar, sessions=active, evaluations=evidence)\n"
+        "            market = observations[symbol]\n"
+        "            decision = _f5_decision(item, market[\"reason\"], market)\n"
+        "            response[\"decisions\"].append(decision)\n"
+        "            if decision[\"allowed\"]:\n"
+        "                response[\"expires_at\"] = min(response[\"expires_at\"], market[\"valid_until\"], calendar[\"coverage_to_utc\"])\n"
+        "            continue\n"
         "        policy = next((p for p in policies if (p[\"strategy_key\"], p[\"horizon\"]) ==\n"
         "                       (item[\"strategy_key\"], item[\"horizon\"])), None)\n"
         "        decision, expires = decide_context(item, bot_kind=payload[\"bot_kind\"], now=now, owner=owner,\n"
@@ -9223,7 +9322,7 @@ from pydantic import BaseModel, Field, StrictInt
 
 app = FastAPI()
 
-CODE_VERSION = "v1.44-mse-swing-shadow"
+CODE_VERSION = "v1.45-mse-n12-f5"
 print(f"🔁 New GPT-agent — code version: {CODE_VERSION}")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -10498,6 +10597,12 @@ def config_ui_prepare_market_tf(cur, req, bot, accounts, lock=False):
             raise ValueError("duplicate parameter names")
         names.add(row["input_param"])
         value = str(change.value or "").strip()
+        if row["input_param"] == "N12_SwingMode":
+            if (bot != "n12" or req.account_login != 13008411 or list(accounts) != [13008411]
+                    or row["param_path"] != "signals.swing_mode"):
+                raise ValueError("N12_SwingMode is scoped to N12 on 13008411")
+            if change.value not in ("SHADOW", "ENFORCE"):
+                raise ValueError("N12_SwingMode must be SHADOW or ENFORCE")
         if not value:
             raise ValueError(f"{row['input_param']}: value is empty")
         values[int(change.row_id)] = value
@@ -17369,6 +17474,8 @@ def bot_runtime_config_current(req: BotRuntimeBaseRequest, request: Request):
                    AND pc.param_path IS NOT NULL
                    AND COALESCE(pc.user_editable, true) = true
                    AND v.config_json #>> string_to_array(pc.param_path, '.') IS NOT NULL
+                   AND (pc.input_param_name <> 'N12_SwingMode' OR
+                        (v.env='prod' AND v.account_login=13008411 AND v.bot_kind='n12' AND v.bot_id='fib'))
                  ORDER BY pc.sort_order, pc.input_param_name
                 """,
                 (current["active_config_id"],),
@@ -17433,6 +17540,8 @@ def bot_runtime_config_resolve_on_init(req: BotRuntimeResolveOnInitRequest, requ
     try:
         with conn.cursor(cursor_factory=DictCursor) as cur:
             catalog = load_runtime_param_catalog(cur, bot_kind)
+            if bot_kind == "n12" and (env, account_login, bot_id, source_id) != ("prod", 13008411, "fib", "fib"):
+                catalog = [row for row in catalog if row["input_param"] != "N12_SwingMode"]
             if not catalog:
                 conn.rollback()
                 return bot_runtime_json_error(404, f"param catalog not found for bot_kind={bot_kind}")
@@ -17478,6 +17587,9 @@ def bot_runtime_config_resolve_on_init(req: BotRuntimeResolveOnInitRequest, requ
                         normalize_runtime_param_value(input_value, value_type)
                         != normalize_runtime_param_value(default_value, value_type)
                     )
+                if bot_kind == "n12" and input_param == "N12_SwingMode":
+                    # Input Form owns this value. Never bootstrap or promote it from MT5.
+                    continue
                 if bot_kind == "rm_controller" and input_param == "lotsizeKoeff" and db_value is not None:
                     # This new account setting is canonical. A stale local RM
                     # template must not republish it at restart; every existing
@@ -18726,6 +18838,9 @@ _mse_previous_account_scale_rows = config_ui_account_scale_rows
 
 def config_ui_account_scale_rows(cur, account_login, bot, rows, editor=False):
     result = _mse_previous_account_scale_rows(cur, account_login, bot, rows, editor=editor)
+    if bot == "n12" and int(account_login) != 13008411:
+        return [row for row in result if (row.get("input_param") or row.get("input_param_name")) != "N12_SwingMode"
+                and row.get("param_key") != "n12_swing_mode"]
     if bot != "rm_controller":
         return result
     def mse_row(row):
